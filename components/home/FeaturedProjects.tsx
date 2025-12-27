@@ -30,10 +30,10 @@ export default function FeaturedProjects() {
       {/* 粒子背景 - 移动端上下堆叠，桌面端左右并排 */}
       <div className="absolute inset-0 grid grid-cols-1 md:grid-cols-2">
         <div className="relative aspect-square md:aspect-auto md:h-full">
-          <MorphingParticles texturePath="/textures/icons/huang.png" density={150} transparent />
+          <MorphingParticles texturePath="/textures/icons/huang.png" density={250} transparent />
         </div>
         <div className="relative aspect-square md:aspect-auto md:h-full">
-          <MorphingParticles texturePath="/textures/icons/peng.png" density={150} transparent />
+          <MorphingParticles texturePath="/textures/icons/peng.png" density={250} transparent />
         </div>
       </div>
       

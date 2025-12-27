@@ -2,6 +2,7 @@
 
 import { useEffect, useRef } from 'react'
 import * as THREE from 'three'
+import gsap from 'gsap'
 
 // Simplex Noise GLSL
 const noiseGLSL = `
@@ -112,41 +113,83 @@ async function loadImageData(src: string): Promise<ImageData> {
   })
 }
 
-function distanceFunction(point: [number, number], imageData: ImageData): number {
-  const x = Math.round(point[0])
-  const y = Math.round(point[1])
-  if (x < 0 || x >= 500 || y < 0 || y >= 500) return 1
-  const pixelRedIndex = (x + y * imageData.width) * 4
-  const pixel = imageData.data[pixelRedIndex] / 255
-  return pixel * pixel * pixel
-}
-
-function findNearestShapePoints(basePoints: [number, number][], imageData: ImageData): [number, number][] {
-  const shapePoints: [number, number][] = []
-  const step = 2
+// Web Worker代码 - 与源代码一致，在Worker中计算最近点
+const workerCode = `
+self.onmessage = function(e) {
+  const { imageData, pointsBase, density } = e.data;
+  
+  const distanceFunction = function(point, imageData) {
+    const pixelRedIndex = (Math.round(point[0]) + Math.round(point[1]) * imageData.width) * 4;
+    const pixel = imageData.data[pixelRedIndex] / 255;
+    return pixel * pixel * pixel;
+  };
+  
+  const linearMap = (x, a, b, c, d) => ((x - a) * (d - c)) / (b - a) + c;
+  
+  // 收集形状点
+  const shapePoints = [];
+  const step = 2;
   for (let y = 0; y < 500; y += step) {
     for (let x = 0; x < 500; x += step) {
-      const dist = distanceFunction([x, y], imageData)
-      if (dist < 0.5) shapePoints.push([x, y])
+      const dist = distanceFunction([x, y], imageData);
+      if (dist < 0.5) shapePoints.push([x, y]);
     }
   }
   
-  const nearestPoints: [number, number][] = []
-  for (const bp of basePoints) {
-    let nearestPoint: [number, number] = [bp[0], bp[1]]
-    let nearestDistance = Infinity
-    for (const sp of shapePoints) {
-      if (Math.random() < 0.75) continue
-      const distance = Math.sqrt((sp[0] - bp[0]) ** 2 + (sp[1] - bp[1]) ** 2)
-      const pixelRedValue = distanceFunction(sp, imageData)
+  // 为每个基础点找到最近的形状点
+  const nearestPoints = [];
+  for (let i = 0; i < pointsBase.length; i++) {
+    const bp = pointsBase[i];
+    let nearestPoint = [bp[0], bp[1]];
+    let nearestDistance = Infinity;
+    
+    for (let j = 0; j < shapePoints.length; j++) {
+      if (Math.random() < 0.75) continue;
+      const sp = shapePoints[j];
+      const distance = Math.sqrt(Math.pow(sp[0] - bp[0], 2) + Math.pow(sp[1] - bp[1], 2));
+      const pixelRedValue = distanceFunction(sp, imageData);
       if (pixelRedValue < 1 && distance < nearestDistance) {
-        nearestDistance = distance
-        nearestPoint = sp
+        nearestDistance = distance;
+        nearestPoint = sp;
       }
     }
-    nearestPoints.push(nearestPoint)
+    nearestPoints.push(nearestPoint[0] - 250, nearestPoint[1] - 250);
   }
-  return nearestPoints
+  
+  self.postMessage({ nearestPoints });
+};
+`
+
+function createPointsWorker(imageData: ImageData, basePoints: [number, number][], density: number): Promise<number[]> {
+  return new Promise((resolve, reject) => {
+    const blob = new Blob([workerCode], { type: 'application/javascript' })
+    const url = URL.createObjectURL(blob)
+    const worker = new Worker(url)
+    
+    worker.onmessage = (e) => {
+      const { nearestPoints } = e.data
+      worker.terminate()
+      URL.revokeObjectURL(url)
+      resolve(nearestPoints)
+    }
+    
+    worker.onerror = (e) => {
+      worker.terminate()
+      URL.revokeObjectURL(url)
+      reject(e)
+    }
+    
+    // 传递数据到Worker
+    worker.postMessage({
+      imageData: {
+        data: Array.from(imageData.data),
+        width: imageData.width,
+        height: imageData.height
+      },
+      pointsBase: basePoints,
+      density
+    })
+  })
 }
 
 class MorphingParticles {
@@ -163,6 +206,8 @@ class MorphingParticles {
   posTex!: THREE.DataTexture
   posNearestTex!: THREE.DataTexture
   clock: THREE.Clock
+  canvas: HTMLCanvasElement
+  container: HTMLElement | null
   
   size = 256
   count = 0
@@ -183,8 +228,11 @@ class MorphingParticles {
   pulseProgress = 0
   mouseIsOver = false
   everRendered = false
+  resizeObserver: ResizeObserver | null = null
 
   constructor(canvas: HTMLCanvasElement, texturePath: string) {
+    this.canvas = canvas
+    this.container = canvas.parentElement
     const rect = canvas.getBoundingClientRect()
     this.width = rect.width || 600
     this.height = rect.height || 600
@@ -193,7 +241,22 @@ class MorphingParticles {
     canvas.width = this.width * this.pixelRatio
     canvas.height = this.height * this.pixelRatio
 
-    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true, powerPreference: 'high-performance' })
+    // Disable color management like source
+    THREE.ColorManagement.enabled = false
+
+    this.renderer = new THREE.WebGLRenderer({ 
+      canvas, 
+      antialias: true, 
+      alpha: true, 
+      powerPreference: 'high-performance',
+      preserveDrawingBuffer: true,
+      stencil: false,
+      precision: 'highp'
+    })
+    
+    // Get float texture extension
+    this.renderer.getContext().getExtension('EXT_color_buffer_float')
+    
     this.renderer.setSize(this.width, this.height)
     this.renderer.setPixelRatio(this.pixelRatio)
 
@@ -207,7 +270,41 @@ class MorphingParticles {
     this.simCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1)
     this.clock = new THREE.Clock()
 
+    this.initResizeObserver()
     this.initAsync(texturePath)
+  }
+
+  initResizeObserver() {
+    if (this.container) {
+      this.resizeObserver = new ResizeObserver(() => {
+        this.onResize()
+      })
+      this.resizeObserver.observe(this.container)
+    }
+  }
+
+  onResize() {
+    if (!this.container) return
+    
+    const rect = this.container.getBoundingClientRect()
+    this.width = rect.width || 600
+    this.height = rect.height || 600
+    
+    this.canvas.width = this.width * this.pixelRatio
+    this.canvas.height = this.height * this.pixelRatio
+    
+    this.renderer.setSize(this.width, this.height)
+    this.renderer.setPixelRatio(this.pixelRatio)
+    
+    this.camera.aspect = this.width / this.height
+    this.camera.updateProjectionMatrix()
+    
+    // Update render material uniforms if initialized
+    if (this.renderMaterial) {
+      this.renderMaterial.uniforms.uRez.value.set(this.width * this.pixelRatio, this.height * this.pixelRatio)
+      this.renderMaterial.uniforms.uPixelRatio.value = this.pixelRatio
+      this.renderMaterial.needsUpdate = true
+    }
   }
 
   async initAsync(texturePath: string) {
@@ -216,16 +313,19 @@ class MorphingParticles {
     const maxDist = mapRange(this.density, 0, 300, 11, 3)
     const basePoints = poissonDiskSampling(500, 500, minDist, maxDist)
     this.count = basePoints.length
-    const nearestPoints = findNearestShapePoints(basePoints, imageData)
+    
+    // 使用Web Worker计算最近点（与源代码一致）
+    const nearestPointsFlat = await createPointsWorker(imageData, basePoints, this.density)
     
     const length = this.size * this.size
     const posData = new Float32Array(length * 4)
     const nearestData = new Float32Array(length * 4)
     
     for (let i = 0; i < this.count; i++) {
-      const bp = basePoints[i], np = nearestPoints[i]
+      const bp = basePoints[i]
       const bx = (bp[0] - 250) / 250, by = (bp[1] - 250) / 250
-      const nx = (np[0] - 250) / 250, ny = (np[1] - 250) / 250
+      // Worker返回的是已经减去250的扁平数组
+      const nx = nearestPointsFlat[i * 2] / 250, ny = nearestPointsFlat[i * 2 + 1] / 250
       const idx = i * 4
       posData[idx] = bx; posData[idx + 1] = by; posData[idx + 2] = 0; posData[idx + 3] = 0
       nearestData[idx] = nx; nearestData[idx + 1] = ny; nearestData[idx + 2] = 0; nearestData[idx + 3] = 0
@@ -295,6 +395,8 @@ class MorphingParticles {
         uColor1: { value: new THREE.Color(this.color1) }, uColor2: { value: new THREE.Color(this.color2) }, uColor3: { value: new THREE.Color(this.color3) },
         uAlpha: { value: 1 }, uIsHovering: { value: 0 }, uPulseProgress: { value: 0 },
         uParticleScale: { value: particleScale }, uPixelRatio: { value: this.pixelRatio }, uColorScheme: { value: this.colorScheme },
+        uRez: { value: new THREE.Vector2(this.width * this.pixelRatio, this.height * this.pixelRatio) },
+        uMousePos: { value: new THREE.Vector2(0, 0) },
       },
       vertexShader: `
         precision highp float;
@@ -303,20 +405,31 @@ class MorphingParticles {
         uniform float uTime, uParticleScale, uPixelRatio, uIsHovering, uPulseProgress;
         uniform int uColorScheme;
         varying float vVelocity, vScale;
+        varying vec2 vLocalPos, vScreenPos;
         ${noiseGLSL}
         void main() {
           vec4 pos = texture2D(uPosition, uv);
-          float noiseX = snoise(vec3(pos.xy * 10.0, uTime * 0.2 + 100.0)), noiseY = snoise(vec3(pos.xy * 10.0, uTime * 0.2));
-          float noiseX2 = snoise(vec3(pos.xy * 0.5, uTime * 0.15 + 45.0)), noiseY2 = snoise(vec3(pos.xy * 0.5, uTime * 0.15 + 87.0));
-          float cDist = length(pos.xy), progress = uPulseProgress;
+          float noiseX = snoise(vec3(pos.xy * 10.0, uTime * 0.2 + 100.0));
+          float noiseY = snoise(vec3(pos.xy * 10.0, uTime * 0.2));
+          float noiseX2 = snoise(vec3(pos.xy * 0.5, uTime * 0.15 + 45.0));
+          float noiseY2 = snoise(vec3(pos.xy * 0.5, uTime * 0.15 + 87.0));
+          float cDist = length(pos.xy);
+          float progress = uPulseProgress;
           float t = smoothstep(progress - 0.25, progress, cDist) - smoothstep(progress, progress + 0.25, cDist);
           t *= smoothstep(1.0, 0.0, cDist);
           pos.xy *= 1.0 + (t * 0.02);
-          float dist = mix(0.0, smoothstep(0.0, 0.9, pos.w), uIsHovering);
-          pos.y += noiseY * 0.005 * dist + noiseY2 * 0.02;
-          pos.x += noiseX * 0.005 * dist + noiseX2 * 0.02;
-          vVelocity = pos.w; vScale = pos.z;
-          gl_Position = projectionMatrix * modelViewMatrix * vec4(pos.xy, 0.0, 1.0);
+          float dist = smoothstep(0.0, 0.9, pos.w);
+          dist = mix(0.0, dist, uIsHovering);
+          pos.y += noiseY * 0.005 * dist;
+          pos.x += noiseX * 0.005 * dist;
+          pos.y += noiseY2 * 0.02;
+          pos.x += noiseX2 * 0.02;
+          vVelocity = pos.w;
+          vScale = pos.z;
+          vLocalPos = pos.xy;
+          vec4 viewSpace = modelViewMatrix * vec4(pos.xy, 0.0, 1.0);
+          gl_Position = projectionMatrix * viewSpace;
+          vScreenPos = gl_Position.xy;
           float minScale = 0.25 + float(uColorScheme) * 0.75;
           gl_PointSize = ((vScale * 7.0) * (uPixelRatio * 0.5) * uParticleScale) + (minScale * uPixelRatio);
         }
@@ -324,18 +437,38 @@ class MorphingParticles {
       fragmentShader: `
         precision highp float;
         varying float vScale, vVelocity;
+        varying vec2 vLocalPos, vScreenPos;
         uniform vec3 uColor1, uColor2, uColor3;
-        uniform float uAlpha;
+        uniform vec2 uMousePos, uRez;
+        uniform float uAlpha, uTime;
         uniform int uColorScheme;
+        ${noiseGLSL}
+        #define PI 3.1415926535897932384626433832795
+        vec2 rotate(vec2 v, float a) {
+          float s = sin(a);
+          float c = cos(a);
+          mat2 m = mat2(c, s, -s, c);
+          return m * v;
+        }
         void main() {
-          vec2 uv = gl_PointCoord.xy - 0.5; uv.y *= -1.0;
-          float h = 0.8, progress = vVelocity;
+          float uBorderSize = 0.2;
+          float ratio = uRez.x / uRez.y;
+          vec2 uv = gl_PointCoord.xy - 0.5;
+          uv.y *= -1.0;
+          vec2 tuv = vScreenPos;
+          tuv = rotate(tuv, uTime * 1.0);
+          tuv.y *= 1.0 / ratio;
+          tuv += 0.5;
+          float h = 0.8;
+          float progress = vVelocity;
           vec3 col = mix(mix(uColor1, uColor2, progress / h), mix(uColor2, uColor3, (progress - h) / (1.0 - h)), step(h, progress));
+          vec3 color = col;
           float disc = smoothstep(0.5, 0.45, length(uv));
           float a = uAlpha * disc * smoothstep(0.1, 0.2, vScale);
           if (a < 0.01) discard;
-          col = mix(col, col * clamp(vVelocity, 0.0, 1.0), float(uColorScheme));
-          gl_FragColor = vec4(clamp(col, 0.0, 1.0), clamp(a, 0.0, 1.0));
+          color = clamp(color, 0.0, 1.0);
+          color = mix(color, color * clamp(vVelocity, 0.0, 1.0), float(uColorScheme));
+          gl_FragColor = vec4(color, clamp(a, 0.0, 1.0));
         }
       `,
       transparent: true, depthTest: false, depthWrite: false,
@@ -356,32 +489,46 @@ class MorphingParticles {
     geometry.setAttribute('uv', new THREE.BufferAttribute(uvs, 2))
     geometry.setAttribute('seeds', new THREE.BufferAttribute(seeds, 4))
     this.mesh = new THREE.Points(geometry, this.renderMaterial)
+    this.mesh.position.set(0, 0, 0)
     this.mesh.scale.set(5, -5, 5)
     this.scene.add(this.mesh)
   }
 
-  onHoverStart() { this.mouseIsOver = true }
-  onHoverEnd() { this.mouseIsOver = false }
+  onHoverStart() {
+    this.mouseIsOver = true
+    gsap.to(this, { hoverProgress: 1, duration: 0.5, ease: 'power3.out' })
+    gsap.fromTo(this, { pulseProgress: 0 }, { pulseProgress: 1, duration: 2, delay: 0.1, ease: 'power2.out' })
+  }
+  onHoverEnd() {
+    this.mouseIsOver = false
+    gsap.to(this, { hoverProgress: 0, duration: 0.5, ease: 'power3.out' })
+    gsap.fromTo(this, { pulseProgress: 0 }, { pulseProgress: 1, duration: 2, delay: 0, ease: 'power2.out' })
+  }
 
   update() {
     if (!this.mesh || !this.simMaterial || !this.renderMaterial) return
     const dt = this.clock.getDelta()
     this.time += dt
     this.lastTime = this.clock.getElapsedTime()
-    this.hoverProgress += ((this.mouseIsOver ? 1 : 0) - this.hoverProgress) * 0.05
-    if (this.mouseIsOver) { this.pulseProgress += dt * 0.5; if (this.pulseProgress > 1.5) this.pulseProgress = 0 }
+    
     const particleScale = this.width / this.pixelRatio / 2000 * this.particlesScale
 
     this.simMaterial.uniforms.uPosition.value = this.everRendered ? this.rt1.texture : this.posTex
     this.simMaterial.uniforms.uTime.value = this.lastTime
     this.simMaterial.uniforms.uIsHovering.value = this.hoverProgress
-    this.renderer.setRenderTarget(this.rt2); this.renderer.render(this.simScene, this.simCamera); this.renderer.setRenderTarget(null)
+    this.renderer.setRenderTarget(this.rt2)
+    this.renderer.render(this.simScene, this.simCamera)
+    this.renderer.setRenderTarget(null)
 
     this.renderMaterial.uniforms.uPosition.value = this.everRendered ? this.rt2.texture : this.posTex
     this.renderMaterial.uniforms.uTime.value = this.lastTime
     this.renderMaterial.uniforms.uParticleScale.value = particleScale
     this.renderMaterial.uniforms.uIsHovering.value = this.hoverProgress
     this.renderMaterial.uniforms.uPulseProgress.value = this.pulseProgress
+    
+    // Render like source: autoClear=false, manual clear
+    this.renderer.autoClear = false
+    this.renderer.clear()
     this.renderer.render(this.scene, this.camera)
 
     const tmp = this.rt1; this.rt1 = this.rt2; this.rt2 = tmp
@@ -389,6 +536,7 @@ class MorphingParticles {
   }
 
   dispose() {
+    this.resizeObserver?.disconnect()
     this.mesh?.geometry.dispose(); this.simMaterial?.dispose(); this.renderMaterial?.dispose()
     this.rt1?.dispose(); this.rt2?.dispose(); this.posTex?.dispose(); this.posNearestTex?.dispose()
     this.renderer.dispose()
