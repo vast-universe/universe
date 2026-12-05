@@ -1,0 +1,224 @@
+---
+title: 数据库基础
+description: SQL 与 NoSQL 数据库核心概念
+date: 2024-12-28
+tags: ['数据库', '后端']
+---
+
+# 数据库基础
+
+了解关系型数据库和非关系型数据库的核心概念。
+
+## SQL 基础
+
+### 数据定义 (DDL)
+
+```sql
+-- 创建表
+CREATE TABLE users (
+  id SERIAL PRIMARY KEY,
+  name VARCHAR(100) NOT NULL,
+  email VARCHAR(255) UNIQUE NOT NULL,
+  age INT,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+-- 修改表
+ALTER TABLE users ADD COLUMN phone VARCHAR(20);
+ALTER TABLE users DROP COLUMN age;
+ALTER TABLE users RENAME COLUMN phone TO mobile;
+
+-- 删除表
+DROP TABLE users;
+```
+
+### 数据操作 (DML)
+
+```sql
+-- 插入
+INSERT INTO users (name, email) VALUES ('Alice', 'alice@example.com');
+INSERT INTO users (name, email) VALUES
+  ('Bob', 'bob@example.com'),
+  ('Charlie', 'charlie@example.com');
+
+-- 查询
+SELECT * FROM users;
+SELECT name, email FROM users WHERE id = 1;
+SELECT * FROM users WHERE name LIKE 'A%';
+SELECT * FROM users ORDER BY created_at DESC LIMIT 10;
+
+-- 更新
+UPDATE users SET name = 'Alice Smith' WHERE id = 1;
+
+-- 删除
+DELETE FROM users WHERE id = 1;
+```
+
+### 聚合与分组
+
+```sql
+-- 聚合函数
+SELECT COUNT(*) FROM users;
+SELECT AVG(age), MAX(age), MIN(age) FROM users;
+
+-- 分组
+SELECT department, COUNT(*) as count
+FROM employees
+GROUP BY department
+HAVING COUNT(*) > 5;
+```
+
+### 连接查询
+
+```sql
+-- 内连接
+SELECT users.name, orders.total
+FROM users
+INNER JOIN orders ON users.id = orders.user_id;
+
+-- 左连接
+SELECT users.name, orders.total
+FROM users
+LEFT JOIN orders ON users.id = orders.user_id;
+
+-- 多表连接
+SELECT u.name, o.total, p.name as product
+FROM users u
+JOIN orders o ON u.id = o.user_id
+JOIN products p ON o.product_id = p.id;
+```
+
+## Node.js 中使用数据库
+
+### PostgreSQL (pg)
+
+```javascript
+import pg from 'pg'
+
+const pool = new pg.Pool({
+  host: 'localhost',
+  port: 5432,
+  database: 'mydb',
+  user: 'postgres',
+  password: 'password',
+})
+
+// 查询
+const { rows } = await pool.query('SELECT * FROM users WHERE id = $1', [1])
+
+// 插入
+await pool.query(
+  'INSERT INTO users (name, email) VALUES ($1, $2)',
+  ['Alice', 'alice@example.com']
+)
+
+// 事务
+const client = await pool.connect()
+try {
+  await client.query('BEGIN')
+  await client.query('UPDATE accounts SET balance = balance - $1 WHERE id = $2', [100, 1])
+  await client.query('UPDATE accounts SET balance = balance + $1 WHERE id = $2', [100, 2])
+  await client.query('COMMIT')
+} catch (e) {
+  await client.query('ROLLBACK')
+  throw e
+} finally {
+  client.release()
+}
+```
+
+### MySQL (mysql2)
+
+```javascript
+import mysql from 'mysql2/promise'
+
+const pool = mysql.createPool({
+  host: 'localhost',
+  user: 'root',
+  password: 'password',
+  database: 'mydb',
+})
+
+const [rows] = await pool.query('SELECT * FROM users WHERE id = ?', [1])
+```
+
+### MongoDB
+
+```javascript
+import { MongoClient } from 'mongodb'
+
+const client = new MongoClient('mongodb://localhost:27017')
+await client.connect()
+
+const db = client.db('mydb')
+const users = db.collection('users')
+
+// 插入
+await users.insertOne({ name: 'Alice', email: 'alice@example.com' })
+
+// 查询
+const user = await users.findOne({ email: 'alice@example.com' })
+const allUsers = await users.find({ age: { $gte: 18 } }).toArray()
+
+// 更新
+await users.updateOne(
+  { _id: user._id },
+  { $set: { name: 'Alice Smith' } }
+)
+
+// 删除
+await users.deleteOne({ _id: user._id })
+```
+
+## ORM: Prisma
+
+```bash
+npm install prisma @prisma/client
+npx prisma init
+```
+
+```prisma
+// prisma/schema.prisma
+model User {
+  id        Int      @id @default(autoincrement())
+  email     String   @unique
+  name      String?
+  posts     Post[]
+  createdAt DateTime @default(now())
+}
+
+model Post {
+  id        Int      @id @default(autoincrement())
+  title     String
+  content   String?
+  published Boolean  @default(false)
+  author    User     @relation(fields: [authorId], references: [id])
+  authorId  Int
+}
+```
+
+```javascript
+import { PrismaClient } from '@prisma/client'
+
+const prisma = new PrismaClient()
+
+// 创建
+const user = await prisma.user.create({
+  data: { name: 'Alice', email: 'alice@example.com' }
+})
+
+// 查询
+const users = await prisma.user.findMany({
+  where: { name: { contains: 'Ali' } },
+  include: { posts: true }
+})
+
+// 更新
+await prisma.user.update({
+  where: { id: 1 },
+  data: { name: 'Alice Smith' }
+})
+
+// 删除
+await prisma.user.delete({ where: { id: 1 } })
+```

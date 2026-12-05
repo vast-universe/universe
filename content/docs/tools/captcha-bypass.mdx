@@ -1,0 +1,513 @@
+---
+title: 验证码对抗技术解析
+description: reCAPTCHA / hCaptcha / Cloudflare Turnstile / 滑块验证码的原理与自动化应对方案
+date: 2025-01-08
+tags: ['验证码', '反检测', '自动化', '安全']
+---
+
+# 验证码对抗技术解析
+
+验证码是自动化流程中最常见的拦路虎。本文梳理主流验证码的检测原理和合法测试场景下的应对方案。
+
+## 验证码类型全景
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│                    验证码类型分类                              │
+├─────────────────────────────────────────────────────────────┤
+│                                                             │
+│  传统型 (需要用户交互)                                        │
+│    → 图片文字识别 (已过时)                                    │
+│    → 滑块拼图 (极验/网易/腾讯)                                │
+│    → 点选文字/图标                                           │
+│    → 旋转图片                                                │
+│                                                             │
+│  无感型 (后台风控评分)                                        │
+│    → reCAPTCHA v3 (Google)                                  │
+│    → hCaptcha Enterprise                                    │
+│    → Cloudflare Turnstile                                   │
+│    → OpenAI Sentinel PoW                                    │
+│                                                             │
+│  混合型 (评分低时弹出交互)                                    │
+│    → reCAPTCHA v2 (勾选 → 可能弹图片)                        │
+│    → hCaptcha (勾选 → 图片分类)                              │
+│                                                             │
+└─────────────────────────────────────────────────────────────┘
+```
+
+## 一、reCAPTCHA
+
+### reCAPTCHA v2 — "我不是机器人"
+
+```
+检测维度:
+  → 鼠标轨迹: 移动到勾选框的路径是否自然
+  → 浏览器环境: Canvas/WebGL/Audio 指纹
+  → Cookie: _GRECAPTCHA, NID 等 Google Cookie
+  → 行为历史: 同一浏览器之前的验证记录
+  → IP 信誉: Google 内部的 IP 风控数据库
+
+评分结果:
+  高分 → 直接通过 (只需勾选)
+  中分 → 弹出图片选择 ("选出所有红绿灯")
+  低分 → 反复弹图片，几乎无法通过
+```
+
+```python
+# reCAPTCHA v2 的 HTTP 流程
+# 1. 页面加载时获取 sitekey
+#    <div class="g-recaptcha" data-sitekey="6Le..."></div>
+
+# 2. 用户勾选后，Stripe.js 向 Google 发请求
+#    POST https://www.google.com/recaptcha/api2/userverify
+#    → 返回 g-recaptcha-response token
+
+# 3. 商户后端用 secret key 验证 token
+#    POST https://www.google.com/recaptcha/api/siteverify
+#    secret=xxx&response=token
+#    → {"success": true, "score": 0.9}
+```
+
+### reCAPTCHA v3 — 无感评分
+
+```
+完全无 UI，纯后台评分:
+  → 页面加载时自动收集浏览器数据
+  → 鼠标移动、滚动、键盘输入模式
+  → 页面停留时间
+  → 返回 0.0-1.0 的分数
+
+  0.9+ → 几乎确定是人类
+  0.5  → 可疑
+  0.1  → 几乎确定是机器人
+
+商户自行决定阈值:
+  score < 0.3 → 拒绝
+  score < 0.7 → 弹出 v2 验证
+  score >= 0.7 → 放行
+```
+
+### 应对方案
+
+```
+方案 1: 打码平台 (最通用)
+  → 2Captcha / Anti-Captcha / CapSolver
+  → 把 sitekey + 页面 URL 发给平台
+  → 平台返回 g-recaptcha-response token
+  → 耗时 10-30 秒，费用 $1-3/千次
+
+方案 2: 浏览器自动化 + 高质量环境
+  → Playwright + 真实浏览器指纹
+  → 模拟自然鼠标轨迹
+  → 保持 Cookie 连续性
+  → v3 场景下可能拿到高分
+
+方案 3: 音频验证 (v2)
+  → 点击音频按钮 → 下载 mp3
+  → 用语音识别 API 转文字
+  → 提交文字答案
+  → Google 已大幅限制此路径
+```
+
+```python
+# 打码平台示例 (2Captcha)
+import requests
+import time
+
+API_KEY = "your_2captcha_key"
+
+def solve_recaptcha(sitekey, page_url):
+    # 1. 提交任务
+    resp = requests.post("https://2captcha.com/in.php", data={
+        "key": API_KEY,
+        "method": "userrecaptcha",
+        "googlekey": sitekey,
+        "pageurl": page_url,
+        "json": 1,
+    }).json()
+    task_id = resp["request"]
+
+    # 2. 轮询结果 (通常 15-30 秒)
+    for _ in range(60):
+        time.sleep(5)
+        result = requests.get("https://2captcha.com/res.php", params={
+            "key": API_KEY, "action": "get",
+            "id": task_id, "json": 1,
+        }).json()
+        if result["status"] == 1:
+            return result["request"]  # g-recaptcha-response token
+
+    return None
+
+# 使用
+token = solve_recaptcha("6Le...", "https://target.com/login")
+# 把 token 放到表单的 g-recaptcha-response 字段提交
+```
+
+## 二、hCaptcha
+
+```
+与 reCAPTCHA 类似但独立于 Google:
+  → Cloudflare 默认使用 hCaptcha (已部分切换到 Turnstile)
+  → 图片分类任务: "选出所有包含飞机的图片"
+  → 也有无感模式 (Enterprise)
+
+检测维度:
+  → 浏览器指纹 (与 reCAPTCHA 类似)
+  → 鼠标/触摸行为
+  → 设备传感器数据 (移动端)
+  → IP 信誉
+  → 历史验证记录
+
+HTTP 流程:
+  1. 获取 sitekey (页面 HTML 中)
+  2. POST https://hcaptcha.com/checksiteconfig
+  3. POST https://hcaptcha.com/getcaptcha/{sitekey}
+     → 返回图片任务
+  4. POST https://hcaptcha.com/checkcaptcha/{sitekey}/{key}
+     → 提交答案
+  5. 返回 h-captcha-response token
+```
+
+```python
+# hCaptcha 打码平台方案
+def solve_hcaptcha(sitekey, page_url):
+    resp = requests.post("https://2captcha.com/in.php", data={
+        "key": API_KEY,
+        "method": "hcaptcha",
+        "sitekey": sitekey,
+        "pageurl": page_url,
+        "json": 1,
+    }).json()
+    task_id = resp["request"]
+
+    for _ in range(60):
+        time.sleep(5)
+        result = requests.get("https://2captcha.com/res.php", params={
+            "key": API_KEY, "action": "get",
+            "id": task_id, "json": 1,
+        }).json()
+        if result["status"] == 1:
+            return result["request"]
+    return None
+```
+
+## 三、Cloudflare Turnstile
+
+```
+Cloudflare 的下一代验证:
+  → 大多数情况完全无感 (用户看不到任何 UI)
+  → 不依赖图片识别，纯环境检测
+  → 比 reCAPTCHA v3 更轻量
+
+检测维度:
+  → Private Access Token (Apple 设备)
+  → 浏览器 API 探测 (Canvas, WebGL, etc.)
+  → TLS 指纹 (与 Cloudflare WAF 共享数据)
+  → JavaScript 执行环境完整性
+  → 不收集鼠标轨迹 (隐私友好)
+
+三种模式:
+  Managed   → Cloudflare 自动决定是否弹验证
+  Non-interactive → 纯后台，永远不弹 UI
+  Invisible → 嵌入页面，用户无感知
+```
+
+```python
+# Turnstile 的 HTTP 流程
+# 1. 页面中嵌入:
+#    <div class="cf-turnstile" data-sitekey="0x4AAA..."></div>
+
+# 2. Turnstile JS 自动执行检测
+#    POST https://challenges.cloudflare.com/cdn-cgi/challenge-platform/...
+#    → 返回 cf-turnstile-response token
+
+# 3. 商户后端验证:
+#    POST https://challenges.cloudflare.com/turnstile/v0/siteverify
+#    secret=xxx&response=token
+#    → {"success": true}
+
+# 打码平台方案:
+def solve_turnstile(sitekey, page_url):
+    resp = requests.post("https://2captcha.com/in.php", data={
+        "key": API_KEY,
+        "method": "turnstile",
+        "sitekey": sitekey,
+        "pageurl": page_url,
+        "json": 1,
+    }).json()
+    task_id = resp["request"]
+
+    for _ in range(60):
+        time.sleep(5)
+        result = requests.get("https://2captcha.com/res.php", params={
+            "key": API_KEY, "action": "get",
+            "id": task_id, "json": 1,
+        }).json()
+        if result["status"] == 1:
+            return result["request"]
+    return None
+```
+
+## 四、滑块验证码 (极验/网易/腾讯)
+
+```
+国内主流验证码:
+  极验 (GeeTest)  → 滑块拼图 + 行为分析
+  网易易盾        → 滑块 + 点选 + 推理
+  腾讯天御        → 滑块 + 拼图
+
+检测维度:
+  → 滑动轨迹: 速度曲线、加速度、抖动
+  → 轨迹特征: 人类滑动有"快-慢-快"的节奏
+  → 设备信息: 加密后的浏览器指纹
+  → 时间戳序列: 每个采样点的时间间隔
+```
+
+### 滑块轨迹模拟
+
+```python
+import random
+import math
+
+def generate_slide_track(distance):
+    """生成拟人化滑动轨迹"""
+    tracks = []
+    current = 0
+    t = 0
+    mid = distance * 0.7  # 70% 处开始减速
+
+    while current < distance:
+        if current < mid:
+            # 加速阶段
+            a = random.uniform(2, 4)
+        else:
+            # 减速阶段
+            a = -random.uniform(1, 3)
+
+        dt = random.uniform(0.01, 0.03)
+        t += dt
+        v = a * dt
+        move = max(1, int(v * 10))
+
+        if current + move > distance:
+            move = distance - current
+
+        # 添加 Y 轴微小抖动 (人手不可能完全水平)
+        dy = random.randint(-2, 2)
+
+        tracks.append({
+            "x": move,
+            "y": dy,
+            "t": round(t * 1000),  # 毫秒
+        })
+        current += move
+
+    # 末尾添加微调 (人类会在终点附近来回调整)
+    for _ in range(random.randint(2, 5)):
+        t += random.uniform(0.05, 0.15)
+        tracks.append({
+            "x": random.choice([-1, 0, 1]),
+            "y": random.randint(-1, 1),
+            "t": round(t * 1000),
+        })
+
+    return tracks
+```
+
+### 缺口识别
+
+```python
+# 方法 1: OpenCV 模板匹配
+import cv2
+import numpy as np
+
+def find_gap_position(bg_image, gap_image):
+    """识别滑块缺口位置"""
+    bg = cv2.imread(bg_image, 0)
+    gap = cv2.imread(gap_image, 0)
+
+    # 边缘检测
+    bg_edge = cv2.Canny(bg, 100, 200)
+    gap_edge = cv2.Canny(gap, 100, 200)
+
+    # 模板匹配
+    result = cv2.matchTemplate(bg_edge, gap_edge, cv2.TM_CCOEFF_NORMED)
+    _, _, _, max_loc = cv2.minMaxLoc(result)
+
+    return max_loc[0]  # 缺口的 X 坐标
+
+# 方法 2: 像素差异法
+def find_gap_by_diff(bg_with_gap, bg_without_gap):
+    """对比有缺口和无缺口的背景图"""
+    img1 = cv2.imread(bg_with_gap)
+    img2 = cv2.imread(bg_without_gap)
+    diff = cv2.absdiff(img1, img2)
+    gray = cv2.cvtColor(diff, cv2.COLOR_BGR2GRAY)
+    _, thresh = cv2.threshold(gray, 30, 255, cv2.THRESH_BINARY)
+    contours, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+    if contours:
+        largest = max(contours, key=cv2.contourArea)
+        x, y, w, h = cv2.boundingRect(largest)
+        return x  # 缺口左边缘 X 坐标
+    return None
+```
+
+## 五、PoW 验证码 (Proof of Work)
+
+```
+OpenAI Sentinel 就是这类:
+  → 服务端下发 seed + difficulty
+  → 客户端暴力搜索满足条件的 nonce
+  → 计算量可调 (difficulty 越高越慢)
+  → 不需要人类交互，纯算力验证
+
+目的:
+  → 不是区分人/机器人
+  → 而是增加自动化的计算成本
+  → 批量请求时 CPU 成本线性增长
+
+应对:
+  → 直接用 Python 重写算法 (参见逆向教程)
+  → 无法绕过，只能老实算
+  → 可以用多线程/多进程加速
+```
+
+## 六、打码平台对比
+
+```
+┌──────────────┬──────────┬──────────────┬──────────┬──────────┐
+│ 平台          │ reCAPTCHA│ hCaptcha     │ Turnstile│ 滑块      │
+├──────────────┼──────────┼──────────────┼──────────┼──────────┤
+│ 2Captcha     │ ✓ $2.99‰ │ ✓ $2.99‰     │ ✓ $2.99‰ │ ✓        │
+│ Anti-Captcha │ ✓ $2.00‰ │ ✓ $2.00‰     │ ✓        │ ✓        │
+│ CapSolver    │ ✓ $1.50‰ │ ✓ $1.50‰     │ ✓ $1.50‰ │ ✓        │
+│ CapMonster   │ ✓ 本地部署│ ✓ 本地部署    │ ✗        │ ✓        │
+│ YesCaptcha   │ ✓        │ ✓            │ ✓        │ ✓        │
+└──────────────┴──────────┴──────────────┴──────────┴──────────┘
+
+‰ = 每千次价格 (USD)
+```
+
+## 七、通用打码封装
+
+```python
+class CaptchaSolver:
+    """统一验证码求解接口"""
+
+    def __init__(self, api_key, provider="2captcha"):
+        self.api_key = api_key
+        self.provider = provider
+        self.base_url = {
+            "2captcha": "https://2captcha.com",
+            "anticaptcha": "https://api.anti-captcha.com",
+            "capsolver": "https://api.capsolver.com",
+        }[provider]
+
+    def solve(self, captcha_type, sitekey, page_url, **kwargs):
+        """统一入口"""
+        method_map = {
+            "recaptcha_v2": "userrecaptcha",
+            "recaptcha_v3": "userrecaptcha",
+            "hcaptcha": "hcaptcha",
+            "turnstile": "turnstile",
+        }
+
+        data = {
+            "key": self.api_key,
+            "method": method_map.get(captcha_type, captcha_type),
+            "sitekey": sitekey if captcha_type != "recaptcha_v2" else None,
+            "googlekey": sitekey if "recaptcha" in captcha_type else None,
+            "pageurl": page_url,
+            "json": 1,
+        }
+        # v3 需要 action 和 min_score
+        if captcha_type == "recaptcha_v3":
+            data["version"] = "v3"
+            data["action"] = kwargs.get("action", "verify")
+            data["min_score"] = kwargs.get("min_score", 0.7)
+
+        data = {k: v for k, v in data.items() if v is not None}
+
+        # 提交
+        resp = requests.post(f"{self.base_url}/in.php", data=data).json()
+        if resp.get("status") != 1:
+            return None
+
+        task_id = resp["request"]
+
+        # 轮询
+        import time
+        for _ in range(120):
+            time.sleep(5)
+            result = requests.get(f"{self.base_url}/res.php", params={
+                "key": self.api_key, "action": "get",
+                "id": task_id, "json": 1,
+            }).json()
+            if result.get("status") == 1:
+                return result["request"]
+            if "ERROR" in str(result.get("request", "")):
+                return None
+        return None
+
+# 使用
+solver = CaptchaSolver("your_api_key", provider="2captcha")
+token = solver.solve("turnstile", "0x4AAA...", "https://target.com")
+```
+
+## 八、浏览器自动化方案
+
+不用打码平台，用真实浏览器通过验证：
+
+```python
+# Playwright + stealth 插件
+from playwright.sync_api import sync_playwright
+
+with sync_playwright() as p:
+    browser = p.chromium.launch(
+        headless=False,  # 有头模式，通过率更高
+        args=[
+            "--disable-blink-features=AutomationControlled",
+        ],
+    )
+    context = browser.new_context(
+        viewport={"width": 1920, "height": 1080},
+        user_agent="Mozilla/5.0 ...",
+        locale="en-US",
+    )
+    page = context.new_page()
+
+    # 注入 stealth 脚本 (隐藏自动化特征)
+    page.add_init_script("""
+        Object.defineProperty(navigator, 'webdriver', {get: () => undefined});
+        delete navigator.__proto__.webdriver;
+    """)
+
+    page.goto("https://target.com")
+
+    # 等待 Turnstile/reCAPTCHA 自动完成
+    # 无感验证码通常在页面加载后几秒内自动通过
+    page.wait_for_timeout(5000)
+
+    # 检查是否通过
+    token = page.evaluate("""
+        document.querySelector('[name="cf-turnstile-response"]')?.value
+        || document.querySelector('[name="g-recaptcha-response"]')?.value
+        || ''
+    """)
+    print(f"Token: {token[:50]}..." if token else "未通过")
+```
+
+## 选择策略
+
+```
+场景                          推荐方案
+──────────────────────────────────────────────────
+少量请求 (< 100/天)           浏览器自动化 (免费)
+中量请求 (100-10000/天)       打码平台 ($3-30/天)
+大量请求 (> 10000/天)         CapMonster 本地部署
+PoW 类 (Sentinel)             自行实现算法 (免费)
+滑块验证码                    OpenCV 缺口识别 + 轨迹模拟
+无感验证 (v3/Turnstile)       高质量浏览器环境 + 打码兜底
+```

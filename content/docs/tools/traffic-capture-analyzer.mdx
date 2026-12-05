@@ -1,0 +1,777 @@
+---
+title: 自动化抓包分析工具
+description: 自动录制 HTTP 流量并分析 API 端点、动态参数、Cookie 链与请求签名
+date: 2025-01-05
+tags: ['抓包', '分析', '自动化', '工具']
+---
+
+# 自动化抓包分析工具
+
+手动分析 HAR 文件效率低，本文实现一个自动化工具：录制流量 → 自动识别 API 端点 → 找出动态参数 → 画出 Cookie/Token 依赖链。
+
+## 工具定位
+
+```
+手动逆向流程:
+  1. 打开 DevTools → 手动操作 → 导出 HAR
+  2. 肉眼对比两次 HAR → 找动态参数
+  3. 手动追踪 Cookie 来源
+  4. 手动画请求依赖图
+  → 耗时 1-2 小时
+
+自动化分析:
+  1. Playwright 录制 HAR (自动操作或手动)
+  2. 脚本自动对比多次 HAR → 标记动态参数
+  3. 自动追踪 Set-Cookie → Cookie 使用链
+  4. 自动生成请求依赖图 + 骨架代码
+  → 耗时 5 分钟
+```
+
+## 一、HAR 录制器
+
+```python
+"""
+har_recorder.py — 自动录制 HAR 流量
+支持: 手动操作录制 / 自动操作录制 / 多次录制对比
+"""
+
+import json
+import time
+from pathlib import Path
+from playwright.sync_api import sync_playwright
+
+
+class HARRecorder:
+    """HAR 流量录制器"""
+
+    def __init__(self, output_dir="./har_captures"):
+        self.output_dir = Path(output_dir)
+        self.output_dir.mkdir(exist_ok=True)
+
+    def record_manual(self, url, name="capture"):
+        """手动操作模式: 打开浏览器，手动操作，按回车结束"""
+        har_path = self.output_dir / f"{name}_{int(time.time())}.har"
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=False)
+            context = browser.new_context(
+                record_har_path=str(har_path),
+                record_har_content="embed",
+            )
+            page = context.new_page()
+            page.goto(url)
+
+            input(f"\n[录制中] 手动操作完成后按回车保存 → {har_path.name}\n")
+
+            context.close()
+            browser.close()
+
+        print(f"[+] HAR 已保存: {har_path}")
+        return str(har_path)
+
+    def record_auto(self, url, actions, name="capture"):
+        """
+        自动操作模式: 按脚本执行操作并录制
+        actions: [(action_type, selector, value), ...]
+          action_type: click / fill / wait / goto
+        """
+        har_path = self.output_dir / f"{name}_{int(time.time())}.har"
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=False)
+            context = browser.new_context(
+                record_har_path=str(har_path),
+                record_har_content="embed",
+            )
+            page = context.new_page()
+            page.goto(url)
+            page.wait_for_load_state("networkidle")
+
+            for action_type, selector, value in actions:
+                if action_type == "click":
+                    page.click(selector)
+                elif action_type == "fill":
+                    page.fill(selector, value)
+                elif action_type == "wait":
+                    page.wait_for_timeout(int(value))
+                elif action_type == "goto":
+                    page.goto(value)
+                elif action_type == "press":
+                    page.press(selector, value)
+
+                page.wait_for_timeout(500)
+
+            context.close()
+            browser.close()
+
+        print(f"[+] HAR 已保存: {har_path}")
+        return str(har_path)
+
+    def record_multiple(self, url, times=2, name="capture"):
+        """多次手动录制，用于后续对比分析"""
+        paths = []
+        for i in range(times):
+            print(f"\n{'='*40}")
+            print(f"  第 {i+1}/{times} 次录制")
+            print(f"{'='*40}")
+            path = self.record_manual(url, name=f"{name}_round{i+1}")
+            paths.append(path)
+        return paths
+```
+
+## 二、HAR 解析器
+
+```python
+"""
+har_parser.py — 解析 HAR 文件，提取结构化请求数据
+"""
+
+import json
+import re
+from urllib.parse import urlparse, parse_qs
+
+
+class HARParser:
+    """HAR 文件解析器"""
+
+    # 静态资源扩展名 (过滤掉)
+    STATIC_EXTENSIONS = {
+        ".js", ".css", ".png", ".jpg", ".jpeg", ".gif", ".svg",
+        ".ico", ".woff", ".woff2", ".ttf", ".eot", ".map",
+    }
+
+    def __init__(self, har_path):
+        with open(har_path, "r", encoding="utf-8") as f:
+            self.har = json.load(f)
+        self.entries = self.har["log"]["entries"]
+
+    def get_api_requests(self, exclude_domains=None):
+        """提取 API 请求 (过滤静态资源)"""
+        exclude = exclude_domains or set()
+        results = []
+
+        for entry in self.entries:
+            req = entry["request"]
+            resp = entry["response"]
+            url = req["url"]
+            parsed = urlparse(url)
+
+            # 过滤静态资源
+            if any(parsed.path.endswith(ext) for ext in self.STATIC_EXTENSIONS):
+                continue
+
+            # 过滤指定域名
+            if any(d in parsed.netloc for d in exclude):
+                continue
+
+            # 提取请求头
+            headers = {h["name"].lower(): h["value"] for h in req["headers"]}
+
+            # 提取请求体
+            body = None
+            if req.get("postData"):
+                body = req["postData"].get("text", "")
+                try:
+                    body = json.loads(body)
+                except (json.JSONDecodeError, TypeError):
+                    pass
+
+            # 提取响应体
+            resp_body = None
+            if resp.get("content", {}).get("text"):
+                try:
+                    resp_body = json.loads(resp["content"]["text"])
+                except (json.JSONDecodeError, TypeError):
+                    resp_body = resp["content"]["text"][:500]
+
+            # 提取 Cookie
+            req_cookies = {c["name"]: c["value"] for c in req.get("cookies", [])}
+            resp_cookies = {}
+            for h in resp.get("headers", []):
+                if h["name"].lower() == "set-cookie":
+                    name = h["value"].split("=")[0]
+                    value = h["value"].split(";")[0].split("=", 1)[-1]
+                    resp_cookies[name] = value
+
+            results.append({
+                "method": req["method"],
+                "url": url,
+                "path": parsed.path,
+                "host": parsed.netloc,
+                "status": resp["status"],
+                "headers": headers,
+                "body": body,
+                "query": parse_qs(parsed.query),
+                "cookies_sent": req_cookies,
+                "cookies_set": resp_cookies,
+                "response": resp_body,
+                "time_ms": entry.get("time", 0),
+            })
+
+        return results
+```
+
+## 三、流量分析引擎
+
+```python
+"""
+traffic_analyzer.py — 核心分析引擎
+功能: 动态参数识别 / Cookie 链追踪 / 请求依赖图 / 签名检测
+"""
+
+import json
+import re
+from collections import defaultdict
+
+
+class TrafficAnalyzer:
+    """流量分析引擎"""
+
+    def __init__(self):
+        self.sessions = []  # 多次录制的请求列表
+
+    def add_session(self, requests):
+        """添加一次录制的请求数据"""
+        self.sessions.append(requests)
+
+    # ─── 1. 动态参数识别 ───
+
+    def find_dynamic_params(self):
+        """对比多次录制，找出每次都不同的参数 (动态参数)"""
+        if len(self.sessions) < 2:
+            return {"error": "需要至少 2 次录制才能对比"}
+
+        s1, s2 = self.sessions[0], self.sessions[1]
+        dynamics = []
+
+        for r1, r2 in zip(s1, s2):
+            if r1["path"] != r2["path"]:
+                continue
+
+            entry = {
+                "method": r1["method"],
+                "path": r1["path"],
+                "dynamic_headers": {},
+                "dynamic_body": {},
+                "dynamic_query": {},
+                "dynamic_cookies": {},
+            }
+
+            # 对比 Header
+            for key in set(list(r1["headers"]) + list(r2["headers"])):
+                v1 = r1["headers"].get(key, "")
+                v2 = r2["headers"].get(key, "")
+                if v1 != v2 and key not in ("date", "age", "x-request-id"):
+                    entry["dynamic_headers"][key] = {
+                        "round1": v1[:80], "round2": v2[:80]
+                    }
+
+            # 对比请求体
+            if isinstance(r1["body"], dict) and isinstance(r2["body"], dict):
+                for key in set(list(r1["body"]) + list(r2["body"])):
+                    v1 = str(r1["body"].get(key, ""))
+                    v2 = str(r2["body"].get(key, ""))
+                    if v1 != v2:
+                        entry["dynamic_body"][key] = {
+                            "round1": v1[:80], "round2": v2[:80]
+                        }
+
+            # 对比 Query
+            for key in set(list(r1["query"]) + list(r2["query"])):
+                v1 = str(r1["query"].get(key, ""))
+                v2 = str(r2["query"].get(key, ""))
+                if v1 != v2:
+                    entry["dynamic_query"][key] = {
+                        "round1": v1[:80], "round2": v2[:80]
+                    }
+
+            # 对比 Cookie
+            for key in set(list(r1["cookies_sent"]) + list(r2["cookies_sent"])):
+                v1 = r1["cookies_sent"].get(key, "")
+                v2 = r2["cookies_sent"].get(key, "")
+                if v1 != v2:
+                    entry["dynamic_cookies"][key] = True
+
+            has_dynamic = any([
+                entry["dynamic_headers"],
+                entry["dynamic_body"],
+                entry["dynamic_query"],
+                entry["dynamic_cookies"],
+            ])
+            if has_dynamic:
+                dynamics.append(entry)
+
+        return dynamics
+
+    # ─── 2. Cookie 链追踪 ───
+
+    def trace_cookie_chain(self, requests=None):
+        """追踪 Cookie 的 Set → 使用 链路"""
+        reqs = requests or self.sessions[0]
+        chain = {}  # cookie_name → {set_by, used_by}
+
+        for i, req in enumerate(reqs):
+            step = f"[{i}] {req['method']} {req['path']}"
+
+            # 记录 Set-Cookie
+            for name in req["cookies_set"]:
+                if name not in chain:
+                    chain[name] = {"set_by": step, "used_by": []}
+
+            # 记录 Cookie 使用
+            for name in req["cookies_sent"]:
+                if name in chain:
+                    chain[name]["used_by"].append(step)
+                else:
+                    chain[name] = {"set_by": "(预设/浏览器)", "used_by": [step]}
+
+        return chain
+
+    # ─── 3. 请求依赖图 ───
+
+    def build_dependency_graph(self, requests=None):
+        """
+        分析请求间的数据依赖:
+        响应中的值 → 后续请求中使用 = 依赖关系
+        """
+        reqs = requests or self.sessions[0]
+        deps = []
+
+        # 收集所有响应中的值
+        resp_values = {}  # value → (step_index, key_path)
+        for i, req in enumerate(reqs):
+            if isinstance(req["response"], dict):
+                self._extract_values(req["response"], f"resp[{i}]", resp_values)
+
+        # 检查后续请求是否使用了前序响应的值
+        for i, req in enumerate(reqs):
+            # 检查请求体
+            if isinstance(req["body"], dict):
+                for key, value in req["body"].items():
+                    val_str = str(value)
+                    if len(val_str) > 8 and val_str in resp_values:
+                        source = resp_values[val_str]
+                        deps.append({
+                            "from": source,
+                            "to": f"req[{i}].body.{key}",
+                            "value": val_str[:60],
+                        })
+
+            # 检查请求头
+            for key, value in req["headers"].items():
+                if len(value) > 8 and value in resp_values:
+                    source = resp_values[value]
+                    deps.append({
+                        "from": source,
+                        "to": f"req[{i}].headers.{key}",
+                        "value": value[:60],
+                    })
+
+            # 检查 URL 参数
+            for key, values in req["query"].items():
+                for value in values:
+                    if len(value) > 8 and value in resp_values:
+                        source = resp_values[value]
+                        deps.append({
+                            "from": source,
+                            "to": f"req[{i}].query.{key}",
+                            "value": value[:60],
+                        })
+
+        return deps
+
+    def _extract_values(self, obj, prefix, result, depth=0):
+        """递归提取 JSON 中的所有字符串值"""
+        if depth > 5:
+            return
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                self._extract_values(v, f"{prefix}.{k}", result, depth + 1)
+        elif isinstance(obj, list):
+            for idx, v in enumerate(obj):
+                self._extract_values(v, f"{prefix}[{idx}]", result, depth + 1)
+        elif isinstance(obj, str) and len(obj) > 8:
+            result[obj] = prefix
+
+    # ─── 4. 签名/加密检测 ───
+
+    def detect_signatures(self, requests=None):
+        """检测可能的签名/加密参数"""
+        reqs = requests or self.sessions[0]
+        suspects = []
+
+        # 签名特征模式
+        patterns = {
+            "hex_32": re.compile(r"^[a-f0-9]{32}$"),       # MD5
+            "hex_40": re.compile(r"^[a-f0-9]{40}$"),       # SHA1
+            "hex_64": re.compile(r"^[a-f0-9]{64}$"),       # SHA256
+            "base64": re.compile(r"^[A-Za-z0-9+/]{20,}={0,2}$"),  # Base64
+            "jwt": re.compile(r"^eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$"),
+            "uuid": re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"),
+            "timestamp": re.compile(r"^1[0-9]{9,12}$"),    # Unix timestamp
+        }
+
+        # 已知签名 Header 名
+        sign_headers = {
+            "authorization", "x-sign", "x-signature", "x-token",
+            "x-timestamp", "x-nonce", "openai-sentinel-token",
+        }
+
+        for i, req in enumerate(reqs):
+            step = f"[{i}] {req['method']} {req['path']}"
+
+            # 检查 Header
+            for key, value in req["headers"].items():
+                if key in sign_headers:
+                    suspects.append({
+                        "step": step, "location": f"header.{key}",
+                        "value": value[:80], "type": "known_sign_header",
+                    })
+                    continue
+                for pname, pattern in patterns.items():
+                    if pattern.match(value):
+                        suspects.append({
+                            "step": step, "location": f"header.{key}",
+                            "value": value[:80], "type": pname,
+                        })
+                        break
+
+            # 检查请求体
+            if isinstance(req["body"], dict):
+                for key, value in req["body"].items():
+                    val_str = str(value)
+                    for pname, pattern in patterns.items():
+                        if pattern.match(val_str):
+                            suspects.append({
+                                "step": step, "location": f"body.{key}",
+                                "value": val_str[:80], "type": pname,
+                            })
+                            break
+
+        return suspects
+```
+
+## 四、报告生成器
+
+```python
+"""
+report_generator.py — 生成分析报告
+"""
+
+import json
+
+
+class ReportGenerator:
+    """分析报告生成器"""
+
+    def __init__(self, analyzer):
+        self.analyzer = analyzer
+
+    def generate_summary(self, requests=None):
+        """生成完整分析报告"""
+        reqs = requests or self.analyzer.sessions[0]
+
+        report = []
+        report.append("=" * 60)
+        report.append("  流量分析报告")
+        report.append("=" * 60)
+
+        # 1. API 端点列表
+        report.append("\n## API 端点\n")
+        for i, req in enumerate(reqs):
+            status_mark = "✓" if req["status"] < 400 else "✗"
+            report.append(
+                f"  [{i:2d}] {status_mark} {req['method']:6s} "
+                f"{req['path'][:60]:60s} → {req['status']}"
+            )
+
+        # 2. Cookie 链
+        report.append("\n## Cookie 链\n")
+        chain = self.analyzer.trace_cookie_chain(reqs)
+        for name, info in chain.items():
+            report.append(f"  {name}:")
+            report.append(f"    设置: {info['set_by']}")
+            if info["used_by"]:
+                report.append(f"    使用: {', '.join(info['used_by'][:3])}")
+
+        # 3. 动态参数
+        if len(self.analyzer.sessions) >= 2:
+            report.append("\n## 动态参数 (多次对比)\n")
+            dynamics = self.analyzer.find_dynamic_params()
+            for d in dynamics:
+                report.append(f"  {d['method']} {d['path']}:")
+                for loc in ["dynamic_headers", "dynamic_body",
+                            "dynamic_query", "dynamic_cookies"]:
+                    items = d[loc]
+                    if items:
+                        loc_name = loc.replace("dynamic_", "")
+                        for key in items:
+                            report.append(f"    [{loc_name}] {key} ← 动态")
+
+        # 4. 签名检测
+        report.append("\n## 疑似签名/加密参数\n")
+        sigs = self.analyzer.detect_signatures(reqs)
+        for s in sigs:
+            report.append(
+                f"  {s['step']}\n"
+                f"    {s['location']} ({s['type']})\n"
+                f"    值: {s['value']}"
+            )
+
+        # 5. 数据依赖
+        report.append("\n## 请求间数据依赖\n")
+        deps = self.analyzer.build_dependency_graph(reqs)
+        for d in deps:
+            report.append(f"  {d['from']}")
+            report.append(f"    → {d['to']}")
+            report.append(f"    值: {d['value']}")
+
+        return "\n".join(report)
+
+    def generate_skeleton_code(self, requests=None):
+        """生成 Python 骨架代码"""
+        reqs = requests or self.analyzer.sessions[0]
+        lines = [
+            "from curl_cffi import requests as curl_requests",
+            "import json",
+            "",
+            'session = curl_requests.Session(impersonate="chrome131")',
+            "",
+        ]
+
+        for i, req in enumerate(reqs):
+            lines.append(f"# ─── 步骤 {i}: {req['method']} {req['path']} ───")
+
+            if req["method"] == "GET":
+                lines.append(f'resp_{i} = session.get("{req["url"]}")')
+            else:
+                if isinstance(req["body"], dict):
+                    body_str = json.dumps(req["body"], indent=4, ensure_ascii=False)
+                    lines.append(f"resp_{i} = session.post(")
+                    lines.append(f'    "{req["url"]}",')
+                    lines.append(f"    json={body_str},")
+                    lines.append(f")")
+                else:
+                    lines.append(f'resp_{i} = session.post("{req["url"]}")')
+
+            lines.append(f"print(f'[{i}] {{resp_{i}.status_code}}')")
+            lines.append("")
+
+        return "\n".join(lines)
+```
+
+## 五、完整使用流程
+
+```python
+"""
+main.py — 一键分析
+"""
+
+from har_recorder import HARRecorder
+from har_parser import HARParser
+from traffic_analyzer import TrafficAnalyzer
+from report_generator import ReportGenerator
+
+
+def analyze_target(url, times=2):
+    """完整分析流程"""
+
+    # 1. 录制多次
+    recorder = HARRecorder()
+    har_paths = recorder.record_multiple(url, times=times)
+
+    # 2. 解析 HAR
+    analyzer = TrafficAnalyzer()
+    all_requests = []
+
+    for path in har_paths:
+        parser = HARParser(path)
+        requests = parser.get_api_requests(
+            exclude_domains={"google", "facebook", "doubleclick"}
+        )
+        analyzer.add_session(requests)
+        all_requests.append(requests)
+        print(f"[+] 解析 {path}: {len(requests)} 个 API 请求")
+
+    # 3. 生成报告
+    report = ReportGenerator(analyzer)
+
+    # 文本报告
+    summary = report.generate_summary()
+    print(summary)
+
+    with open("analysis_report.txt", "w", encoding="utf-8") as f:
+        f.write(summary)
+    print("\n[+] 报告已保存: analysis_report.txt")
+
+    # 骨架代码
+    skeleton = report.generate_skeleton_code()
+    with open("skeleton.py", "w", encoding="utf-8") as f:
+        f.write(skeleton)
+    print("[+] 骨架代码已保存: skeleton.py")
+
+    return summary
+
+
+# 使用
+if __name__ == "__main__":
+    analyze_target("https://chatgpt.com/", times=2)
+```
+
+## 六、分析 HAR 文件 (无需录制)
+
+```python
+# 如果已经有 HAR 文件，直接分析
+
+def analyze_existing_hars(*har_paths):
+    """分析已有的 HAR 文件"""
+    analyzer = TrafficAnalyzer()
+
+    for path in har_paths:
+        parser = HARParser(path)
+        requests = parser.get_api_requests(
+            exclude_domains={"google", "facebook", "analytics"}
+        )
+        analyzer.add_session(requests)
+        print(f"[+] {path}: {len(requests)} 个 API 请求")
+
+    report = ReportGenerator(analyzer)
+    print(report.generate_summary())
+
+# 单个 HAR
+# analyze_existing_hars("capture.har")
+
+# 两个 HAR 对比 (自动找动态参数)
+# analyze_existing_hars("round1.har", "round2.har")
+```
+
+## 七、mitmproxy 实时分析
+
+```python
+"""
+realtime_analyzer.py — mitmproxy 插件，实时分析流量
+$ mitmdump -s realtime_analyzer.py
+"""
+
+import json
+import re
+from collections import defaultdict
+from mitmproxy import http
+
+# 状态
+api_log = []
+cookie_chain = defaultdict(lambda: {"set_by": None, "used_by": []})
+sign_patterns = {
+    "hex_32": re.compile(r"^[a-f0-9]{32}$"),
+    "hex_64": re.compile(r"^[a-f0-9]{64}$"),
+    "base64_long": re.compile(r"^[A-Za-z0-9+/]{40,}={0,2}$"),
+    "jwt": re.compile(r"^eyJ[A-Za-z0-9_-]+\.eyJ"),
+}
+
+SKIP_EXT = {".js", ".css", ".png", ".jpg", ".svg", ".ico", ".woff2", ".map"}
+
+
+class RealtimeAnalyzer:
+    def response(self, flow: http.HTTPFlow):
+        url = flow.request.url
+        path = flow.request.path
+
+        # 跳过静态资源
+        if any(path.endswith(ext) for ext in SKIP_EXT):
+            return
+
+        method = flow.request.method
+        status = flow.response.status_code
+
+        # 记录 Set-Cookie
+        for key, value in flow.response.headers.items(multi=True):
+            if key.lower() == "set-cookie":
+                name = value.split("=")[0]
+                cookie_chain[name]["set_by"] = f"{method} {path}"
+
+        # 记录 Cookie 使用
+        cookie_header = flow.request.headers.get("cookie", "")
+        for pair in cookie_header.split(";"):
+            pair = pair.strip()
+            if "=" in pair:
+                name = pair.split("=")[0]
+                cookie_chain[name]["used_by"].append(f"{method} {path}")
+
+        # 检测签名
+        alerts = []
+        for hname, hvalue in flow.request.headers.items():
+            for pname, pattern in sign_patterns.items():
+                if pattern.match(hvalue):
+                    alerts.append(f"  ⚠ header.{hname} → {pname}")
+
+        # 输出
+        mark = "✓" if status < 400 else "✗"
+        print(f"[{mark}] {method:6s} {path[:70]:70s} → {status}")
+        for alert in alerts:
+            print(alert)
+
+    def done(self):
+        # 保存分析结果
+        print("\n" + "=" * 60)
+        print("  Cookie 链")
+        print("=" * 60)
+        for name, info in cookie_chain.items():
+            print(f"  {name}:")
+            print(f"    设置: {info['set_by']}")
+            if info["used_by"]:
+                unique = list(dict.fromkeys(info["used_by"]))[:3]
+                print(f"    使用: {', '.join(unique)}")
+
+
+addons = [RealtimeAnalyzer()]
+```
+
+## 八、输出示例
+
+```
+============================================================
+  流量分析报告
+============================================================
+
+## API 端点
+
+  [ 0] ✓ GET    /                                → 200
+  [ 1] ✓ GET    /api/auth/csrf                   → 200
+  [ 2] ✓ POST   /api/auth/signin/openai          → 200
+  [ 3] ✓ GET    /authorize?...                   → 302
+  [ 4] ✓ POST   /api/accounts/user/register      → 200
+  [ 5] ✓ GET    /api/accounts/email-otp/send     → 200
+  [ 6] ✓ POST   /api/accounts/email-otp/validate → 200
+  [ 7] ✓ POST   /api/accounts/create_account     → 200
+
+## Cookie 链
+
+  __cf_bm:
+    设置: [0] GET /
+    使用: [1] GET /api/auth/csrf, [2] POST /api/auth/signin/openai
+  oai-did:
+    设置: (预设/浏览器)
+    使用: [0] GET /, [1] GET /api/auth/csrf, ...
+
+## 动态参数 (多次对比)
+
+  POST /api/auth/signin/openai:
+    [body] csrfToken ← 动态
+  POST /api/accounts/user/register:
+    [header] openai-sentinel-token ← 动态
+  GET /authorize:
+    [query] code_challenge ← 动态
+    [query] state ← 动态
+
+## 疑似签名/加密参数
+
+  [4] POST /api/accounts/user/register
+    header.openai-sentinel-token (base64)
+    值: {"p":"gAAAAABk...","t":"","c":"xxx"}
+
+## 请求间数据依赖
+
+  resp[1].csrfToken
+    → req[2].body.csrfToken
+    值: a1b2c3d4e5f6...
+```

@@ -1,0 +1,1082 @@
+---
+title: ChatGPT Register 架构解析
+description: 批量 ChatGPT 账号注册自动化工具的完整架构与实现原理
+date: 2025-01-04
+tags: ['项目', '自动化', 'Python', '反检测']
+---
+
+# ChatGPT Register 架构解析
+
+一个批量 ChatGPT 账号注册自动化工具，覆盖从临时邮箱创建、注册流程、OAuth Token 获取到凭证上传的完整链路。
+
+## 项目结构
+
+```
+chatgpt_register/
+├── cli.py                  # CLI 入口，参数解析
+├── wizard.py               # TUI 交互式配置向导
+├── dashboard.py            # Rich 实时监控面板
+├── config/
+│   ├── model.py            # Pydantic v2 配置模型
+│   └── profile.py          # TOML 配置持久化
+├── core/
+│   ├── register.py         # 注册流程 HTTP 编排
+│   ├── tokens.py           # Token 持久化 & JWT 解码
+│   ├── batch.py            # 并发批处理调度
+│   ├── http.py             # 浏览器指纹 & HTTP 客户端
+│   ├── sentinel.py         # Sentinel PoW 令牌生成
+│   ├── proxy_pool.py       # 代理池负载均衡
+│   ├── proxy_parser.py     # 代理地址解析
+│   └── humanize.py         # 拟人化邮箱前缀生成
+├── adapters/
+│   ├── base.py             # 邮箱适配器基类
+│   ├── duckmail.py         # DuckMail 适配器
+│   ├── mailtm.py           # Mail.tm 适配器
+│   ├── mailcow.py          # Mailcow 适配器 (IMAP)
+│   ├── catchmail.py        # Catchmail.io 适配器
+│   └── maildrop.py         # Maildrop.cc 适配器 (GraphQL)
+└── upload/
+    ├── common.py           # 上传通用逻辑
+    ├── cpa.py              # CPA 文件上传
+    └── sub2api.py          # Sub2API JSON 上传
+```
+
+## 分层架构
+
+```
+┌─────────────────────────────────────────────────┐
+│          CLI / TUI 交互层                        │
+│   cli.py → wizard.py → dashboard.py             │
+├─────────────────────────────────────────────────┤
+│          配置层                                   │
+│   config/model.py (Pydantic v2 校验)             │
+│   config/profile.py (TOML 持久化)                │
+├─────────────────────────────────────────────────┤
+│          编排层                                   │
+│   core/batch.py (ThreadPoolExecutor 并发调度)    │
+├─────────────────────────────────────────────────┤
+│          集成层                                   │
+│   core/register.py    adapters/*    upload/*     │
+│   (HTTP 注册流程)     (邮箱提供商)   (凭证上传)    │
+├─────────────────────────────────────────────────┤
+│          基础设施层                                │
+│   core/http.py        core/sentinel.py           │
+│   core/proxy_pool.py  core/humanize.py           │
+│   (指纹伪装/代理/PoW/拟人化)                      │
+└─────────────────────────────────────────────────┘
+```
+
+## 注册流程
+
+### 完整时序
+
+```
+CLI 入口
+  │
+  ├─ 加载/创建 Profile (TOML)
+  ├─ 校验配置 (Pydantic)
+  ├─ 创建归档目录 output/YYYYMMDD_HHMM/
+  ├─ 初始化 ProxyPool + ThreadPoolExecutor
+  │
+  └─ For each account (交错 2-8s 启动):
+       │
+       ├─ 1. 获取代理 (最低负载)
+       ├─ 2. 创建临时邮箱 (via adapter)
+       ├─ 3. 执行注册 HTTP 流程
+       ├─ 4. OAuth 登录获取 Token
+       ├─ 5. 保存 Token 到文件
+       ├─ 6. 上传到 CPA / Sub2API
+       └─ 7. 释放代理
+```
+
+### 注册 HTTP 流程详解 (core/register.py)
+
+```
+Step 0: 访问首页
+  → GET https://chatgpt.com/
+  → 建立会话 Cookie (oai-did 设备 ID)
+
+Step 1: 获取 CSRF Token
+  → GET https://chatgpt.com/api/auth/csrf
+  → 提取 csrfToken
+
+Step 2: 发起 OAuth 登录
+  → POST https://chatgpt.com/api/auth/signin/openai
+  → 参数: prompt=login, ext-oai-did, login_hint=email
+  → 返回 authorize_url
+
+Step 3: 跟随重定向，判断流程分支
+  → GET authorize_url (allow_redirects=True)
+  → 根据最终路径判断:
+     "create-account/password" → 新注册
+     "email-verification"     → 需要 OTP 验证
+     "about-you"              → 填写个人信息
+     "callback"               → 已完成
+
+Step 4: 注册账号
+  → POST https://auth.openai.com/api/accounts/user/register
+  → JSON: {username: email, password: password}
+
+Step 5: 发送验证码
+  → GET https://auth.openai.com/api/accounts/email-otp/send
+
+Step 6: 等待验证邮件
+  → 轮询 adapter.fetch_messages() (每 3s, 超时 120s)
+  → 正则提取 6 位验证码
+
+Step 7: 校验验证码
+  → POST https://auth.openai.com/api/accounts/email-otp/validate
+  → JSON: {code: "123456"}
+
+Step 8: 创建账号 (填写资料)
+  → POST https://auth.openai.com/api/accounts/create_account
+  → JSON: {name: "John Doe", birthdate: "1990-05-15"}
+
+Step 9: 回调完成
+  → GET continue_url (follow redirects)
+```
+
+### OAuth Token 获取流程
+
+注册完成后，通过 OAuth + Sentinel PoW 获取 access_token / refresh_token：
+
+```
+1. 获取 Sentinel 挑战
+   → POST https://sentinel.openai.com/backend-api/sentinel/req
+   → 返回 seed + difficulty
+
+2. 解算 PoW (Proof of Work)
+   → FNV-1a 哈希匹配 difficulty 前缀
+   → 最多 500k 次尝试
+
+3. 构建 Sentinel Token
+   → {p: pow_token, t: "", c: challenge_token, id: device_id}
+
+4. 带 Sentinel 发起授权
+   → GET https://auth.openai.com/authorize
+   → 参数: client_id, redirect_uri, code_challenge (PKCE)
+   → 跟随重定向获取 authorization_code
+
+5. 换取 Token
+   → POST https://auth.openai.com/oauth/token
+   → JSON: {grant_type: "authorization_code", code, code_verifier}
+   → 返回: access_token, refresh_token, id_token
+```
+
+## 邮箱适配器系统
+
+所有适配器继承 `EmailAdapter` 基类，实现三个方法：
+
+```python
+class EmailAdapter:
+    def create_temp_email() -> (email, password, mail_token)
+    def fetch_messages(mail_token) -> list[message]
+    def extract_message_content(mail_token, message) -> str
+```
+
+### 适配器对比
+
+```
+┌──────────────┬────────────┬──────────────┬──────────────┐
+│ 适配器        │ 协议       │ 认证方式      │ 特点          │
+├──────────────┼────────────┼──────────────┼──────────────┤
+│ DuckMail     │ REST API   │ Bearer Token │ 固定域名       │
+│ Mail.tm      │ REST API   │ Bearer Token │ 动态域名       │
+│ Mailcow      │ REST + IMAP│ API Key      │ 自建，用后清理  │
+│ Catchmail.io │ REST API   │ 无需认证      │ 公共邮箱       │
+│ Maildrop.cc  │ GraphQL    │ 无需认证      │ 公共邮箱       │
+└──────────────┴────────────┴──────────────┴──────────────┘
+```
+
+### 适配器工作流 (以 DuckMail 为例)
+
+```
+1. POST /accounts        → 创建邮箱账号
+2. POST /token           → 获取 Bearer Token
+3. GET  /messages         → 轮询收件箱
+4. GET  /messages/{id}    → 获取邮件内容
+5. 正则提取验证码          → 返回 6 位数字
+```
+
+## 反检测体系
+
+### 1. 浏览器指纹伪装 (core/http.py)
+
+使用 `curl-cffi` 实现 TLS 指纹模拟，随机生成 Chrome 配置：
+
+```python
+# 10 个 Chrome 版本配置 (131, 133, 136, 142)
+# 每个版本 2-3 个补丁号范围
+
+User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64)
+            AppleWebKit/537.36 Chrome/131.0.6778.69 Safari/537.36
+
+sec-ch-ua: "Google Chrome";v="131", "Chromium";v="131",
+           "Not_A Brand";v="24"
+```
+
+关键点：`sec-ch-ua` 必须与 User-Agent 中的版本号匹配，否则会被检测。
+
+### 2. Sentinel PoW 令牌 (core/sentinel.py)
+
+OpenAI 的反机器人挑战机制：
+
+```
+服务端下发: seed + difficulty (如 "00000")
+    │
+    ▼
+客户端计算: FNV-1a(seed + base64_config)
+    │
+    ├─ 哈希前缀匹配 difficulty → 成功
+    └─ 不匹配 → 继续尝试 (最多 500k 次)
+    │
+    ▼
+生成 Token: gAAAAAB + base64(config) + ~S
+config 包含: 屏幕尺寸, UA, navigator 属性, 时间戳
+```
+
+### 3. 拟人化邮箱 (core/humanize.py)
+
+用 Faker 生成真实感邮箱前缀，4 种格式随机选择：
+
+```
+firstname.lastname  → emma.wilson@mail.tm
+firstname_YYYY      → emma_1994@mail.tm
+firstnameYY         → emma94@mail.tm
+f.lastname          → e.wilson@mail.tm
+```
+
+### 4. 请求时序随机化
+
+高斯分布延迟，避免固定间隔被检测：
+
+```
+普通步骤:  mean=0.5s, std=0.15s, min=0.2s
+微延迟:    mean=0.3s, std=0.1s,  min=0.1s
+OTP 重试:  mean=1.5s, std=0.4s,  min=0.5s
+```
+
+### 5. 伪装 Trace Headers
+
+添加 Datadog APM 风格的追踪头，伪装成正常监控流量：
+
+```
+traceparent: W3C trace context
+tracestate: Datadog tracing
+x-datadog-*: APM headers
+```
+
+### 6. 设备隔离
+
+每次注册使用独立的：
+- `device_id` (UUID) → 写入 `oai-did` Cookie
+- `auth_session_logging_id` (UUID) → OAuth 流程标识
+- PKCE `code_verifier` / `code_challenge` → 防止授权码拦截
+
+## 并发批处理 (core/batch.py)
+
+### 执行模型
+
+```python
+ThreadPoolExecutor(max_workers=min(configured_workers, total_accounts))
+  │
+  ├─ 交错提交任务 (高斯间隔 ~5s)
+  │   ├─ _register_one(idx=1, ...)
+  │   ├─ _register_one(idx=2, ...)
+  │   └─ ...
+  │
+  └─ as_completed(futures):
+       ├─ 收集结果 (ok, email, error)
+       ├─ 更新 Dashboard
+       └─ 汇总成功/失败数
+```
+
+### Worker 生命周期
+
+```
+1. 从 ProxyPool 获取最低负载代理
+2. 在 Dashboard 注册 worker
+3. 创建临时邮箱
+4. 执行注册流程
+5. OAuth 登录 + 保存 Token
+6. 上传凭证 (CPA / Sub2API)
+7. 写入结果文件 (线程安全, file_lock)
+8. 释放代理 + 清理 (Mailcow 删除邮箱)
+```
+
+### 输出目录结构
+
+```
+output/
+└── 20260315_1430/
+    ├── registered_accounts.txt   # 注册结果
+    ├── ak.txt                    # access_token (每行一个)
+    ├── rk.txt                    # refresh_token (每行一个)
+    ├── codex_tokens/
+    │   ├── user1@mail.tm.json    # 完整 Token JSON
+    │   └── user2@mail.tm.json
+    └── batch.log                 # 执行日志
+```
+
+## 代理池 (core/proxy_pool.py)
+
+负载均衡的代理分配：
+
+```
+ProxyPool
+  ├─ acquire() → 返回当前负载最低的代理
+  ├─ release() → 归还代理，计数 -1
+  └─ RLock 保证线程安全
+
+支持格式:
+  http://host:port
+  socks5://user:pass@host:port
+  host:port (默认 http)
+```
+
+Worker 在整个注册周期内绑定同一代理，不会中途切换。
+
+## 上传系统
+
+### Token 文件格式
+
+```json
+{
+  "type": "codex",
+  "email": "user@mail.tm",
+  "expired": "2026-03-22T14:30:00+08:00",
+  "access_token": "sess-...",
+  "refresh_token": "refresh-...",
+  "id_token": "eyJhbGc...",
+  "account_id": "user-abc123",
+  "last_refresh": "2026-03-15T14:30:00+08:00"
+}
+```
+
+### CPA 上传 (upload/cpa.py)
+
+```
+POST {api_url}
+Content-Type: multipart/form-data
+Authorization: Bearer {token}
+Body: file = token.json
+```
+
+### Sub2API 上传 (upload/sub2api.py)
+
+```
+POST {api_base}/api/v1/admin/accounts
+x-api-key: {key}  或  Authorization: Bearer {token}
+
+Body:
+{
+  "name": "user@mail.tm",
+  "platform": "openai",
+  "type": "oauth",
+  "credentials": {
+    "access_token": "...",
+    "refresh_token": "...",
+    "id_token": "...",
+    "email": "user@mail.tm",
+    "chatgpt_account_id": "...",
+    "expires_at": "..."
+  },
+  "concurrency": 1,
+  "priority": 1,
+  "group_ids": [1, 2, 3]
+}
+```
+
+## 配置系统
+
+### Pydantic 模型层级 (config/model.py)
+
+```
+RegisterConfig
+├── EmailConfig
+│   ├── provider: "duckmail" | "mailcow" | "mailtm" | "catchmail" | "maildrop"
+│   ├── humanize_email: bool
+│   └── 各 provider 子配置 (按需校验)
+├── RegConfig
+│   ├── total_accounts, workers
+│   ├── proxies: list[str]
+│   └── output_file, ak_file, rk_file, token_json_dir
+├── OAuthConfig
+│   ├── enabled, required
+│   └── issuer, client_id, redirect_uri
+└── UploadConfig
+    ├── targets: list["cpa" | "sub2api"]
+    └── cpa / sub2api 子配置
+```
+
+交叉校验：`provider="duckmail"` 时必须提供 `duckmail` 配置段，upload targets 同理。
+
+### Profile 持久化 (config/profile.py)
+
+```
+~/.chatgpt-register/profiles/
+├── default.toml
+├── production.toml
+└── test.toml
+```
+
+TOML 格式，人类可读可编辑。Profile 名称规则：`^[a-z0-9][a-z0-9_-]*$`，最长 64 字符。
+
+## TUI 交互向导 (wizard.py)
+
+基于 Questionary 的多步配置流程：
+
+```
+1. 选择动作: 新建 / 加载已有 / 基于已有派生
+2. 邮箱配置: 选择 provider → 填写 provider 参数
+3. 注册参数: 账号数量 / 并发数 / 代理配置
+4. 上传配置: CPA / Sub2API / 无
+5. 保存 Profile (可选)
+```
+
+## 实时监控面板 (dashboard.py)
+
+基于 Rich 的三栏 TUI：
+
+```
+┌─────────────────────────────────────────────┐
+│ 运行信息                                     │
+│ 邮箱提供者: DuckMail  并发: 3  活跃: 2       │
+│ 成功/失败: 5/1  总进度: 8/10 (80%)           │
+│ [████████████████░░░░]                       │
+├─────────────────────────────────────────────┤
+│ 并发任务状态                                  │
+│ 任务-1 │ socks5://... │ 校验验证码 │ 成功    │
+│ 任务-2 │ 直连         │ 等待邮件   │ 进行中  │
+├─────────────────────────────────────────────┤
+│ 执行日志 (最近 50 条)                         │
+│ 14:30:01 [任务-1] 临时邮箱创建成功            │
+│ 14:30:02 [任务-2] 等待验证码 (最多 120s)...  │
+└─────────────────────────────────────────────┘
+```
+
+8 次/秒刷新，RLock 线程安全。
+
+## 技术栈
+
+| 依赖 | 用途 |
+|------|------|
+| curl-cffi | TLS 指纹模拟的 HTTP 客户端 |
+| pydantic v2 | 类型安全的配置校验 |
+| questionary | 交互式 CLI 提示 |
+| rich | 实时 TUI 面板 |
+| tomli-w | TOML 写入 |
+| faker / names | 拟人化名称生成 |
+
+Python ≥ 3.10，使用 `match` 语句和现代类型注解。
+
+## 逆向分析方法论
+
+这个项目的核心挑战是：如何从一个黑盒的 Web 注册流程中，还原出可以用代码复现的完整 HTTP 调用链。以下是逆向分析的关键手段。
+
+### 1. 浏览器 DevTools 抓包
+
+最基础也最重要的一步——在浏览器中手动走一遍注册流程，用 Network 面板记录所有请求：
+
+```
+Chrome DevTools → Network → Preserve log ✓ → 手动注册一个账号
+
+关注点：
+┌─────────────────────────────────────────────────────┐
+│ 每个请求记录:                                         │
+│                                                     │
+│  1. URL + Method (GET/POST)                         │
+│  2. Request Headers (尤其是自定义头)                   │
+│  3. Request Body (JSON/Form)                        │
+│  4. Response Headers (Set-Cookie, Location)          │
+│  5. Response Body                                   │
+│  6. 重定向链 (301/302 跳转序列)                       │
+│  7. 请求时序和依赖关系                                 │
+└─────────────────────────────────────────────────────┘
+```
+
+实际操作中，注册流程的关键发现：
+
+```
+手动注册时 Network 面板的请求序列:
+
+1. GET  chatgpt.com/                          → Set-Cookie: oai-did=xxx
+2. GET  chatgpt.com/api/auth/csrf             → {"csrfToken": "xxx"}
+3. POST chatgpt.com/api/auth/signin/openai    → {"url": "https://auth.openai.com/authorize?..."}
+4. GET  auth.openai.com/authorize?...         → 302 → 302 → 最终落地页
+   │
+   ├─ 落地页 URL 包含 "create-account" → 新用户
+   ├─ 落地页 URL 包含 "email-otp"      → 需要验证码
+   └─ 落地页 URL 包含 "callback"       → 已登录
+   │
+5. POST auth.openai.com/.../register          → 提交邮箱密码
+6. GET  auth.openai.com/.../email-otp/send    → 触发验证码邮件
+7. POST auth.openai.com/.../email-otp/validate → 提交验证码
+8. POST auth.openai.com/.../create_account    → 提交姓名生日
+9. GET  callback URL                          → 完成注册
+```
+
+### 2. 重定向链分析
+
+注册流程大量使用 302 重定向，这是逆向的难点之一：
+
+```
+浏览器自动跟随重定向，DevTools 中看到的是最终结果
+但代码中需要逐步控制每一跳
+
+技巧: 在 DevTools 中勾选 "Preserve log"
+      并观察 302 响应的 Location 头
+
+示例 - Step 3 的重定向链:
+  POST /api/auth/signin/openai
+    → 返回 JSON {"url": "https://auth.openai.com/authorize?client_id=...&redirect_uri=..."}
+    → GET authorize URL
+      → 302 → /u/login/identifier
+      → 302 → /u/login/password  或  /u/signup
+      → 302 → /create-account/password
+    → 最终 URL 的路径决定了下一步该做什么
+
+代码中的处理:
+  response = session.get(authorize_url, allow_redirects=True)
+  final_path = urlparse(response.url).path
+  match final_path:
+      case path if "create-account" in path: → 走注册流程
+      case path if "email-otp" in path:      → 走验证码流程
+      case path if "callback" in path:       → 已完成
+```
+
+### 3. Cookie 和状态追踪
+
+注册流程是有状态的，Cookie 在各步骤间传递身份：
+
+```
+DevTools → Application → Cookies
+
+关键 Cookie:
+┌──────────────────┬──────────────────────────────────┐
+│ Cookie           │ 作用                              │
+├──────────────────┼──────────────────────────────────┤
+│ oai-did          │ 设备 ID，首次访问时 Set-Cookie     │
+│ __cf_bm          │ Cloudflare Bot Management        │
+│ __Secure-next-*  │ Next.js 会话 Token               │
+│ _cfuvid          │ Cloudflare 访客 ID               │
+└──────────────────┴──────────────────────────────────┘
+
+逆向要点:
+  - 必须用 Session 保持 Cookie 跨请求传递
+  - oai-did 需要在后续请求的 Header 中也带上 (ext-oai-did)
+  - 某些 Cookie 是 Cloudflare 自动设置的，curl-cffi 会处理
+```
+
+### 4. Sentinel PoW 逆向
+
+这是最复杂的部分——OpenAI 的 Sentinel 反机器人系统。逆向方法：
+
+```
+Step 1: 定位 Sentinel 代码
+  → DevTools → Sources → 搜索 "sentinel"
+  → 找到 webpack 打包的 JS 文件
+  → 在 sentinel 相关函数上打断点
+
+Step 2: 分析挑战-响应协议
+  → Network 面板观察:
+    POST /backend-api/sentinel/req
+    Request:  (空或简单参数)
+    Response: {
+      "token": "xxx",
+      "challenge": {
+        "seed": "abc123",
+        "difficulty": "00000",
+        "type": "pow"
+      }
+    }
+
+Step 3: 断点调试 PoW 算法
+  → 在 JS 中找到哈希计算循环
+  → 发现使用 FNV-1a 哈希 (不是 SHA-256)
+  → 算法: 不断递增 nonce，计算 FNV-1a(seed + config)
+  → 直到哈希值的十六进制前缀匹配 difficulty
+
+Step 4: 分析 config 构成
+  → 断点查看传入哈希函数的数据结构
+  → 发现 config 包含浏览器环境信息:
+    {
+      screen: {width, height},
+      navigator: {userAgent, language, platform, ...},
+      timestamp: Date.now(),
+      ...
+    }
+  → 这些值必须与请求头中的 UA 等信息一致
+
+Step 5: 分析 Token 编码格式
+  → 最终 Token: "gAAAAAB" + base64(solved_config) + "~S"
+  → 放在请求头 sentinel-token 中发送
+```
+
+具体的 JS 断点调试过程：
+
+```javascript
+// 在 Chrome DevTools Sources 面板中:
+
+// 1. 搜索关键字定位代码
+//    Ctrl+Shift+F → 搜索 "sentinel" / "proof" / "fnv"
+
+// 2. 找到类似这样的代码 (webpack 混淆后):
+function solvePow(seed, difficulty) {
+  for (let i = 0; i < 500000; i++) {
+    const config = buildConfig(i)  // ← 断点 1: 查看 config 结构
+    const hash = fnv1a(seed + btoa(JSON.stringify(config)))
+    if (hash.startsWith(difficulty)) {  // ← 断点 2: 查看哈希算法
+      return config
+    }
+  }
+}
+
+// 3. 在断点处查看:
+//    - config 对象的所有字段
+//    - fnv1a 函数的实现
+//    - seed 和 difficulty 的来源
+//    - 最终 token 的拼接方式
+```
+
+### 5. TLS 指纹逆向
+
+为什么用 `curl-cffi` 而不是 `requests`？因为 OpenAI 检测 TLS 指纹：
+
+```
+问题: Python requests 的 TLS 握手特征与浏览器不同
+  → 服务端通过 JA3/JA4 指纹识别出非浏览器客户端
+  → 直接返回 403 或触发 Cloudflare 验证
+
+分析方法:
+  1. 用 Wireshark 抓取浏览器的 TLS Client Hello
+  2. 对比 Python requests 的 TLS Client Hello
+  3. 差异点: 密码套件顺序、扩展列表、ALPN 协议等
+
+解决方案: curl-cffi
+  → 底层使用 curl 的 impersonate 功能
+  → 完整模拟 Chrome 的 TLS 握手
+  → 包括: 密码套件、扩展、HTTP/2 设置帧
+
+验证:
+  → 访问 https://tls.browserleaks.com/json
+  → 对比浏览器和 curl-cffi 的 JA3 指纹是否一致
+```
+
+### 6. sec-ch-ua 一致性逆向
+
+```
+发现过程:
+  1. 用 curl-cffi 模拟 Chrome 131 发请求 → 被拦截
+  2. 对比真实 Chrome 131 的请求头 → 发现 sec-ch-ua 不匹配
+  3. sec-ch-ua 是 Chrome 的 Client Hints，包含版本号
+  4. 如果 UA 说是 Chrome 131，但 sec-ch-ua 说是 Chrome 120 → 矛盾 → 被检测
+
+修复:
+  → 为每个 Chrome 版本配置匹配的 sec-ch-ua
+  → User-Agent 中的版本号必须与 sec-ch-ua 中的 v= 一致
+  → Not_A Brand 的值也要匹配对应版本的真实值
+```
+
+### 7. OAuth PKCE 流程逆向
+
+```
+观察 Network 面板中的 OAuth 授权请求:
+
+GET /authorize?
+  client_id=DRivsnm2Mu42T3KOpqdtwB3NYviHYzwD    ← 固定值，直接抄
+  &redirect_uri=https://chatgpt.com/api/auth/callback/openai
+  &response_type=code
+  &scope=openid email profile
+  &state=xxx
+  &code_challenge=xxx                            ← PKCE 参数
+  &code_challenge_method=S256
+
+逆向 PKCE:
+  1. code_verifier: 随机 86 字符 base64url 字符串
+  2. code_challenge: SHA256(code_verifier) 的 base64url 编码
+  3. 授权成功后拿到 authorization_code
+  4. 用 code + code_verifier 换 token
+
+  → client_id 是固定的，从 JS 源码或请求中提取
+  → redirect_uri 也是固定的
+  → PKCE 是标准 RFC 7636，算法公开
+```
+
+### 8. 逆向工具链总结
+
+```
+┌─────────────────────────────────────────────────────┐
+│                  逆向工具链                           │
+├──────────────┬──────────────────────────────────────┤
+│ 工具          │ 用途                                 │
+├──────────────┼──────────────────────────────────────┤
+│ Chrome       │ Network 抓包、Cookie 分析、           │
+│ DevTools     │ JS 断点调试、Sources 搜索             │
+├──────────────┼──────────────────────────────────────┤
+│ Wireshark    │ TLS 握手分析、JA3 指纹对比            │
+├──────────────┼──────────────────────────────────────┤
+│ mitmproxy    │ HTTPS 中间人代理，修改请求测试         │
+├──────────────┼──────────────────────────────────────┤
+│ curl -v      │ 快速验证单个请求是否可复现             │
+├──────────────┼──────────────────────────────────────┤
+│ JS 美化工具   │ webpack 打包代码反混淆               │
+│ (Prettier)   │ 便于阅读和搜索关键函数                │
+├──────────────┼──────────────────────────────────────┤
+│ AST Explorer │ 分析混淆 JS 的语法树结构              │
+├──────────────┼──────────────────────────────────────┤
+│ browserleaks │ 验证 TLS/Canvas/WebGL 指纹一致性      │
+│ .com         │                                      │
+└──────────────┴──────────────────────────────────────┘
+```
+
+### 9. 逆向的迭代过程
+
+实际逆向不是一次完成的，而是不断试错迭代：
+
+```
+Round 1: 基础 HTTP 流程
+  → 用 requests 复现注册步骤
+  → 结果: 被 Cloudflare 拦截 (403)
+  → 原因: TLS 指纹不匹配
+
+Round 2: 换用 curl-cffi
+  → 模拟 Chrome TLS 指纹
+  → 结果: 注册成功，但 OAuth 登录失败
+  → 原因: 缺少 Sentinel Token
+
+Round 3: 逆向 Sentinel
+  → JS 断点分析 PoW 算法
+  → 实现 FNV-1a + config 构建
+  → 结果: Token 生成成功，但被拒绝
+  → 原因: config 中的浏览器属性与 UA 不一致
+
+Round 4: 统一浏览器指纹
+  → UA / sec-ch-ua / Sentinel config 三者一致
+  → 结果: OAuth 成功
+  → 但批量运行时部分失败
+
+Round 5: 反检测优化
+  → 添加随机延迟、设备隔离、Trace Headers
+  → 代理池避免单 IP 高频
+  → 拟人化邮箱避免模式识别
+  → 结果: 稳定运行
+```
+
+### 10. 深入：JS 动态参数和加密逆向
+
+DevTools Network 面板只能看到"发了什么请求"，但很多参数是 JS 动态计算出来的——你在 Network 里看到一个 `token=gAAAAAB...`，但不知道它怎么来的。这才是逆向的核心难点。
+
+#### 问题：Network 面板看不到的东西
+
+```
+你在 Network 面板看到:
+  POST /api/auth/signin/openai
+  Body: {csrfToken: "xxx", callbackUrl: "/", json: true}
+
+但你不知道:
+  - csrfToken 从哪来？(需要先 GET /api/auth/csrf)
+  - 请求头里的 ext-oai-did 从哪来？(JS 生成的 UUID，存在 Cookie 里)
+  - sentinel-token 怎么算出来的？(JS 里的 PoW 计算)
+  - code_challenge 怎么生成的？(JS 里的 PKCE 计算)
+
+这些都藏在 JS 代码里，Network 面板只展示最终结果
+```
+
+#### 方法 1: XHR 断点 — 拦截请求发出的瞬间
+
+```
+这是最实用的技巧：在请求发出前拦截，然后沿调用栈往回追
+
+Chrome DevTools → Sources → XHR/fetch Breakpoints
+  → 添加 URL 包含: "sentinel/req"
+  → 添加 URL 包含: "signin/openai"
+  → 添加 URL 包含: "authorize"
+
+当请求触发时，JS 执行会暂停在 fetch/XMLHttpRequest 调用处
+  → 查看 Call Stack (调用栈)
+  → 逐层往上点，找到构造参数的代码
+  → 在关键变量上 hover 查看当前值
+
+示例 — 追踪 sentinel-token 的来源:
+  1. XHR 断点拦截 POST /authorize
+  2. 暂停后查看 Call Stack:
+     fetch()                          ← 发请求的地方
+     ↑ buildRequest()                 ← 构造请求头
+     ↑ addSentinelToken(headers)      ← 在这里加的 sentinel-token!
+     ↑ solveSentinelChallenge()       ← PoW 计算入口
+     ↑ fnv1aHash(data)                ← 哈希算法
+  3. 在 solveSentinelChallenge 上打断点
+  4. 刷新页面重新触发，逐步调试
+```
+
+#### 方法 2: 全局搜索关键字 — 定位加密代码
+
+```
+Chrome DevTools → Sources → Ctrl+Shift+F (全局搜索)
+
+搜索策略 (按优先级):
+  1. 搜索你在 Network 面板看到的特征值:
+     "gAAAAAB"          → 找到 Sentinel Token 的拼接代码
+     "sentinel"         → 找到 PoW 相关逻辑
+     "code_challenge"   → 找到 PKCE 计算代码
+     "oai-did"          → 找到设备 ID 生成逻辑
+
+  2. 搜索加密/哈希相关的 API:
+     "crypto.subtle"    → Web Crypto API 调用
+     "SHA-256"          → 哈希算法
+     "btoa" / "atob"    → Base64 编码/解码
+     "TextEncoder"      → 二进制编码
+
+  3. 搜索常量和魔数:
+     "DRivsnm2Mu42T3"   → OAuth client_id (从 Network 面板抄来搜)
+     "2166136261"        → FNV-1a 的初始哈希值 (如果你认识这个算法)
+     "16777619"          → FNV-1a 的质数
+
+找到代码后 → 打断点 → 刷新触发 → 逐步调试
+```
+
+#### 方法 3: 处理 Webpack 混淆代码
+
+OpenAI 的前端是 Next.js + Webpack 打包的，代码高度混淆：
+
+```javascript
+// 你搜到的代码长这样 (混淆后):
+var t = n(83012), r = n(45678);
+function o(e) {
+  var a = (0, t.Z)(e, 16777619);
+  return (0, r.Q)("gAAAAAB" + btoa(JSON.stringify(a)));
+}
+
+// 完全看不懂，怎么办？
+```
+
+```
+处理步骤:
+
+Step 1: 格式化代码
+  → Sources 面板底部点 {} (Pretty Print)
+  → 或复制到 Prettier 在线工具格式化
+  → 混淆代码变成可读的缩进格式
+
+Step 2: 断点 + Console 交互
+  → 在混淆函数上打断点
+  → 触发后在 Console 面板直接执行:
+     > t.Z          // 查看这个函数是什么
+     > t.Z.toString()  // 打印函数源码
+     > typeof t.Z   // 确认类型
+     > t.Z(123, 456)  // 试着调用看结果
+
+Step 3: 追踪 Webpack 模块
+  → n(83012) 是 Webpack 的模块引用
+  → 在 Console 中执行: __webpack_require__(83012)
+  → 或搜索 "83012:" 找到模块定义
+  → 逐个模块展开，还原调用链
+
+Step 4: 重命名变量 (心理映射)
+  → 根据断点观察到的行为，给变量起有意义的名字:
+     t.Z → fnv1aHash
+     r.Q → encodeToken
+     n(83012) → hashModule
+     n(45678) → encodingModule
+```
+
+#### 方法 4: Hook 原生 API — 拦截加密操作
+
+在 Console 中注入 Hook，拦截所有加密相关调用：
+
+```javascript
+// 在页面加载前注入 (Sources → Snippets → 运行)
+
+// Hook fetch — 拦截所有网络请求
+const originalFetch = window.fetch;
+window.fetch = async function(...args) {
+  console.group('Fetch:', args[0]);
+  console.log('Options:', args[1]);
+  // 打印请求头
+  if (args[1]?.headers) {
+    console.log('Headers:', Object.fromEntries(
+      args[1].headers instanceof Headers
+        ? args[1].headers.entries()
+        : Object.entries(args[1].headers)
+    ));
+  }
+  console.groupEnd();
+  const result = await originalFetch.apply(this, args);
+  return result;
+};
+
+// Hook crypto.subtle.digest — 拦截哈希计算
+const originalDigest = crypto.subtle.digest.bind(crypto.subtle);
+crypto.subtle.digest = async function(algo, data) {
+  const text = new TextDecoder().decode(data);
+  console.log(`crypto.subtle.digest(${algo})`, {
+    inputLength: data.byteLength,
+    inputPreview: text.slice(0, 200),  // 看看在哈希什么
+  });
+  const result = await originalDigest(algo, data);
+  const hex = Array.from(new Uint8Array(result))
+    .map(b => b.toString(16).padStart(2, '0')).join('');
+  console.log('  → hash:', hex.slice(0, 32) + '...');
+  return result;
+};
+
+// Hook btoa — 拦截 Base64 编码
+const originalBtoa = window.btoa;
+window.btoa = function(str) {
+  if (str.length > 50) {  // 过滤掉短字符串的噪音
+    console.log('btoa() input:', str.slice(0, 200));
+  }
+  return originalBtoa(str);
+};
+```
+
+```
+运行这些 Hook 后，手动走一遍注册流程:
+  → Console 会打印出所有 fetch 请求的完整参数
+  → 所有 SHA-256 哈希的输入内容
+  → 所有 Base64 编码的原始数据
+  → 从这些日志中可以还原出完整的参数构造逻辑
+```
+
+#### 方法 5: 条件断点 — 精准拦截
+
+普通断点会在每次执行时暂停，太频繁。条件断点只在满足条件时暂停：
+
+```
+右键点击行号 → Add conditional breakpoint
+
+示例:
+  // 只在处理 sentinel 相关请求时暂停
+  url.includes('sentinel')
+
+  // 只在哈希结果以 "00000" 开头时暂停 (PoW 成功的瞬间)
+  hash.startsWith('00000')
+
+  // 只在特定参数出现时暂停
+  headers['sentinel-token'] !== undefined
+
+还有一个技巧 — Logpoint (日志断点):
+  右键行号 → Add logpoint
+  输入: 'sentinel config:', JSON.stringify(config)
+  → 不暂停执行，只在 Console 打印日志
+  → 适合观察高频调用的函数
+```
+
+#### 方法 6: 用 mitmproxy 修改请求验证假设
+
+当你觉得"某个参数可能是这样算的"，需要验证：
+
+```
+mitmproxy 工作流:
+
+1. 启动代理
+   $ mitmproxy --listen-port 8080
+
+2. 浏览器设置代理 → localhost:8080
+
+3. 编写拦截脚本 (modify.py):
+   def request(flow):
+       # 修改 sentinel-token 看服务端怎么反应
+       if "authorize" in flow.request.url:
+           # 测试 1: 删掉 token → 看是否必需
+           del flow.request.headers["sentinel-token"]
+
+           # 测试 2: 用错误的 token → 看报错信息
+           flow.request.headers["sentinel-token"] = "fake"
+
+           # 测试 3: 重放旧 token → 看是否有时效性
+           flow.request.headers["sentinel-token"] = saved_old_token
+
+4. 运行: mitmproxy -s modify.py
+
+通过修改请求参数，可以验证:
+  - 哪些参数是必需的 (删掉后 4xx)
+  - 哪些参数有校验 (改错后报特定错误)
+  - 哪些参数有时效性 (重放旧值失败)
+  - 服务端的错误信息往往暗示了正确的格式
+```
+
+#### 方法 7: 对比分析 — 多次请求找规律
+
+```
+同一个操作执行 3-5 次，对比请求差异:
+
+请求 1: sentinel-token = "gAAAAABk...abc123~S"
+请求 2: sentinel-token = "gAAAAABk...def456~S"
+请求 3: sentinel-token = "gAAAAABk...ghi789~S"
+
+观察:
+  - 前缀 "gAAAAAB" 固定 → 这是格式标识
+  - 中间部分每次不同 → 这是动态计算的 payload
+  - 后缀 "~S" 固定 → 这是格式标识
+  - 中间部分 Base64 解码后是 JSON → 包含时间戳和 nonce
+
+对比 Headers:
+  请求 1: sec-ch-ua = "Chrome";v="131"
+  请求 2: sec-ch-ua = "Chrome";v="131"  (相同 → 同一会话不变)
+
+对比 Cookie:
+  请求 1: oai-did=uuid-1
+  请求 2: oai-did=uuid-1  (相同 → 会话级别)
+  新会话:  oai-did=uuid-2  (不同 → 每次新会话生成)
+```
+
+#### 实战案例：逆向 Sentinel Token 的完整过程
+
+把上面的方法串起来，还原一个真实的逆向过程：
+
+```
+第 1 步: 发现问题
+  → curl-cffi 发 GET /authorize 返回 403
+  → 对比浏览器请求，发现多了一个 sentinel-token 头
+  → Network 面板看到值: "gAAAAABk...~S"
+
+第 2 步: 定位生成代码
+  → Ctrl+Shift+F 搜索 "sentinel"
+  → 找到 3 个文件有相关代码
+  → 搜索 "gAAAAAB" 精确定位到 token 拼接处
+
+第 3 步: 打断点，追调用栈
+  → 在 token 拼接处打断点
+  → 刷新页面触发
+  → Call Stack 显示:
+     buildSentinelToken()
+       ← solvePow(seed, difficulty, config)
+         ← generateConfig()
+         ← fnv1aHash(input)
+
+第 4 步: 逐个函数分析
+  → generateConfig(): 在 Console 执行，打印返回值
+     → 发现是浏览器环境信息的数组
+     → 包含 screen.width, navigator.userAgent 等
+
+  → fnv1aHash(): 复制函数体到 Console 测试
+     → 输入已知值，对比输出
+     → 确认是标准 FNV-1a 算法
+
+  → solvePow(): 观察循环逻辑
+     → 递增 nonce，修改 config 中的某个字段
+     → 计算哈希，检查前缀是否匹配 difficulty
+     → 匹配则返回当前 config
+
+第 5 步: 用 Python 复现
+  → 实现 FNV-1a 哈希函数
+  → 构造与 JS 相同结构的 config
+  → 实现 PoW 循环
+  → 拼接 "gAAAAAB" + base64(config) + "~S"
+
+第 6 步: 验证
+  → 用生成的 token 发请求
+  → 失败 → config 中的 UA 与请求头不一致
+  → 修复 → 成功
+```
+
+### 11. 自动化逆向工具链
+
+纯手动分析效率太低，实际逆向大量依赖自动化工具。完整的工具链文档已独立拆分：
+
+→ [Web 逆向工程工具链](../tools/reverse-engineering-toolkit)
+
+涵盖：抓包录制（HAR/cURL/Playwright/mitmproxy）、JS 反混淆（webcrack/synchrony/LLM 辅助）、TLS 指纹分析（ja3er/Wireshark/curl-cffi）、DevTools 高级调试、持续维护监控。
+

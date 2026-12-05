@@ -1,10 +1,14 @@
-const stats = [
-  { label: "开源项目", value: "12+" },
-  { label: "技术文章", value: "50+" },
-  { label: "GitHub Stars", value: "2k+" },
-];
+import { getStats, formatNumber } from "@/lib/content";
 
-export default function Stats() {
+export default async function Stats() {
+  const { docs, projects, stars } = await getStats(process.env.GITHUB_USERNAME);
+
+  const stats = [
+    { label: "学习笔记", value: `${docs}` },
+    { label: "开源项目", value: `${projects}` },
+    { label: "GitHub Stars", value: stars > 0 ? formatNumber(stars) : "0" },
+  ];
+
   return (
     <div className="mx-auto max-w-7xl px-6 lg:px-8">
       <dl className="grid grid-cols-1 gap-x-8 gap-y-10 text-center sm:grid-cols-3">

@@ -1,0 +1,588 @@
+---
+title: Cookie 与会话机制
+description: WAF Cookie 生成原理、会话管理策略与 Cookie 链维护实践
+date: 2025-01-08
+tags: ['Cookie', '会话', '反检测', 'Cloudflare']
+---
+
+# Cookie 与会话机制
+
+自动化请求中，Cookie 管理是最容易被忽视但最关键的环节。WAF 通过 Cookie 追踪会话状态，Cookie 缺失或不一致直接触发拦截。
+
+## Cookie 在反检测中的角色
+
+```
+┌─────────────────────────────────────────────────────────┐
+│                Cookie 检测维度                            │
+├─────────────────────────────────────────────────────────┤
+│                                                         │
+│  1. 存在性检查                                           │
+│     → 必须携带特定 Cookie (如 __cf_bm)                   │
+│     → 缺失 → 直接拦截或触发 Challenge                    │
+│                                                         │
+│  2. 完整性检查                                           │
+│     → Cookie 值是否被篡改                                │
+│     → 是否包含正确的签名/HMAC                            │
+│                                                         │
+│  3. 绑定检查                                             │
+│     → Cookie 与 TLS 指纹绑定                             │
+│     → Cookie 与 IP 绑定                                  │
+│     → 换指纹/换 IP → Cookie 失效                         │
+│                                                         │
+│  4. 时效检查                                             │
+│     → Cookie 过期 → 需要重新获取                         │
+│     → 使用过期 Cookie → 触发风控                         │
+│                                                         │
+│  5. 行为一致性                                           │
+│     → Cookie 获取顺序是否符合正常浏览                     │
+│     → 是否跳过了中间步骤                                 │
+│                                                         │
+└─────────────────────────────────────────────────────────┘
+```
+
+## 一、Cloudflare Cookie 体系
+
+### __cf_bm (Bot Management)
+
+```
+生成原理:
+  1. 首次访问 Cloudflare 站点
+  2. Cloudflare 边缘节点评估请求:
+     → TLS 指纹 (JA3/JA4)
+     → IP 信誉
+     → Header 完整性
+  3. 评估通过 → Set-Cookie: __cf_bm=xxx
+  4. 评估不通过 → 返回 JS Challenge (503)
+
+__cf_bm 结构 (Base64 编码后的加密数据):
+  → 包含: 时间戳 + IP hash + TLS 指纹 hash + 随机数
+  → 由 Cloudflare 边缘节点签名
+  → 无法伪造，只能通过正常流程获取
+
+有效期: 30 分钟
+刷新: 每次请求 Cloudflare 可能更新
+绑定: TLS 指纹 + IP
+```
+
+### cf_clearance (Challenge 通过凭证)
+
+```
+生成条件:
+  → 通过 JS Challenge 或 Turnstile 验证后颁发
+  → 比 __cf_bm 更高级别的信任凭证
+
+生成流程:
+  1. 访问受保护页面 → 返回 Challenge 页面 (503)
+  2. 浏览器执行 JS Challenge:
+     → 收集浏览器指纹
+     → 执行计算任务 (PoW)
+     → 提交结果到 /cdn-cgi/challenge-platform/
+  3. Cloudflare 验证通过
+     → Set-Cookie: cf_clearance=xxx
+  4. 后续请求带 cf_clearance → 跳过 Challenge
+
+有效期: 由站点配置，通常 15-30 分钟
+绑定: TLS 指纹 + IP + User-Agent
+特点: 必须通过浏览器 JS 执行获取，纯 HTTP 无法生成
+```
+
+### _cfuvid (用户标识)
+
+```
+用途: 标识唯一用户/会话
+生成: 首次访问时由 Cloudflare 设置
+有效期: 会话级 (关闭浏览器失效)
+特点: 用于关联同一用户的多次请求
+```
+
+### Cookie 获取实践
+
+```python
+from curl_cffi import requests as curl_requests
+
+class CloudflareCookieManager:
+    """Cloudflare Cookie 全生命周期管理"""
+
+    def __init__(self, impersonate="chrome131"):
+        self.session = curl_requests.Session(impersonate=impersonate)
+        self.cf_cookies = {}
+        self.cookie_time = 0
+
+    def init_cookies(self, base_url):
+        """首次访问获取 __cf_bm"""
+        resp = self.session.get(base_url)
+
+        if resp.status_code == 503 and "challenge" in resp.text.lower():
+            # 需要 JS Challenge，纯 HTTP 无法通过
+            raise Exception("需要浏览器通过 JS Challenge")
+
+        # 提取 Cloudflare Cookie
+        import time
+        self.cookie_time = time.time()
+        self._extract_cf_cookies()
+        return resp
+
+    def _extract_cf_cookies(self):
+        """从 session 中提取 Cloudflare 相关 Cookie"""
+        for name, value in self.session.cookies.items():
+            if name.startswith("__cf") or name in ("cf_clearance", "_cfuvid"):
+                self.cf_cookies[name] = value
+
+    def is_expired(self, max_age=1500):
+        """检查 Cookie 是否即将过期 (默认 25 分钟刷新)"""
+        import time
+        return time.time() - self.cookie_time > max_age
+
+    def refresh_if_needed(self, base_url):
+        """按需刷新 Cookie"""
+        if self.is_expired():
+            self.init_cookies(base_url)
+
+    def request(self, method, url, **kwargs):
+        """带 Cookie 管理的请求"""
+        from urllib.parse import urlparse
+        base = f"{urlparse(url).scheme}://{urlparse(url).netloc}"
+        self.refresh_if_needed(base)
+        return self.session.request(method, url, **kwargs)
+```
+
+### 浏览器获取 cf_clearance
+
+```python
+from playwright.sync_api import sync_playwright
+
+def get_cf_clearance(url, headless=False):
+    """通过浏览器获取 cf_clearance"""
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=headless)
+        context = browser.new_context(
+            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                       "AppleWebKit/537.36 (KHTML, like Gecko) "
+                       "Chrome/131.0.0.0 Safari/537.36"
+        )
+        page = context.new_page()
+        page.goto(url)
+
+        # 等待 Challenge 完成
+        page.wait_for_function(
+            "() => !document.title.includes('Just a moment')",
+            timeout=30000
+        )
+
+        # 提取所有 Cookie
+        cookies = context.cookies()
+        result = {}
+        for c in cookies:
+            if c["name"].startswith("__cf") or c["name"] == "cf_clearance":
+                result[c["name"]] = {
+                    "value": c["value"],
+                    "expires": c.get("expires", -1),
+                    "domain": c["domain"],
+                }
+
+        browser.close()
+        return result
+
+# 将浏览器 Cookie 注入 curl-cffi session
+def inject_cookies(session, cookies, domain):
+    """把浏览器获取的 Cookie 注入 HTTP session"""
+    for name, info in cookies.items():
+        session.cookies.set(name, info["value"], domain=domain)
+```
+
+## 二、Akamai Cookie 体系
+
+### _abck Cookie
+
+```
+_abck 是 Akamai Bot Manager 的核心 Cookie，生成过程:
+
+阶段 1: 初始 Cookie
+  → 首次访问 → Set-Cookie: _abck=初始值
+  → 初始值是无效的，不能通过验证
+  → 格式: 长字符串，包含版本号和加密数据
+
+阶段 2: JS 执行
+  → 页面加载 Akamai 的 JS 文件 (/akam/xxx/xxx.js)
+  → JS 收集浏览器指纹 → 生成 sensor_data
+  → sensor_data 包含 150+ 个浏览器特征值
+
+阶段 3: 提交验证
+  → POST sensor_data 到当前页面
+  → Akamai 验证 sensor_data
+  → 验证通过 → 更新 _abck Cookie (有效值)
+
+阶段 4: 后续请求
+  → 带有效 _abck → 请求放行
+  → _abck 无效或缺失 → 拦截
+
+判断 _abck 是否有效:
+  → 有效的 _abck 通常包含 "~0~" 在特定位置
+  → 无效的包含 "~-1~"
+  → 这不是绝对规则，Akamai 会变更格式
+```
+
+### sensor_data 结构
+
+```
+sensor_data 是一个超长字符串，用分隔符拼接:
+
+关键字段:
+  → 浏览器 UA 和版本
+  → 屏幕分辨率和色深
+  → 时区偏移
+  → 已安装插件列表
+  → Canvas 指纹 (toDataURL hash)
+  → WebGL 渲染器信息
+  → AudioContext 指纹
+  → 鼠标移动事件序列 (坐标 + 时间戳)
+  → 键盘事件序列
+  → 触摸事件 (移动端)
+  → 设备方向传感器数据
+  → 页面可见性变化
+  → Performance API 时序数据
+
+所有数据经过混淆和加密后拼接
+每次 Akamai 更新 JS，混淆方式都会变
+→ 逆向 sensor_data 的维护成本极高
+```
+
+### Akamai Cookie 获取
+
+```python
+# Akamai 必须用浏览器，纯 HTTP 无法生成有效 _abck
+
+def get_akamai_cookies(url, headless=False):
+    """通过浏览器获取 Akamai Cookie"""
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=headless)
+        page = browser.new_page()
+        page.goto(url)
+
+        # 等待 Akamai JS 执行完成
+        # 通常需要 2-5 秒
+        page.wait_for_timeout(5000)
+
+        # 验证 _abck 是否有效
+        cookies = page.context.cookies()
+        abck = next((c for c in cookies if c["name"] == "_abck"), None)
+
+        if abck and "~0~" in abck["value"]:
+            print("[+] _abck Cookie 有效")
+        else:
+            # 可能需要更多交互 (移动鼠标等)
+            page.mouse.move(100, 200)
+            page.mouse.move(300, 400)
+            page.wait_for_timeout(2000)
+
+        cookies = {c["name"]: c["value"] for c in page.context.cookies()}
+        browser.close()
+        return cookies
+```
+
+## 三、会话管理策略
+
+### Cookie 与指纹绑定
+
+```
+核心原则: Cookie 必须与获取时的环境一致
+
+绑定关系:
+  __cf_bm     ← TLS 指纹 + IP
+  cf_clearance ← TLS 指纹 + IP + User-Agent
+  _abck       ← 浏览器指纹 + IP
+
+常见错误:
+  ✗ 用 Playwright 获取 Cookie → 用 requests 发请求
+    (TLS 指纹不同 → Cookie 失效)
+
+  ✗ 用 curl-cffi chrome131 获取 → 切换到 chrome136
+    (TLS 指纹变了 → Cookie 失效)
+
+  ✗ 用代理 A 获取 Cookie → 用代理 B 发请求
+    (IP 变了 → Cookie 失效)
+
+正确做法:
+  ✓ 全程用同一个 curl-cffi Session (同一 impersonate)
+  ✓ 全程用同一个代理 IP (粘性会话)
+  ✓ 浏览器获取的 Cookie 用相同 UA 的 curl-cffi 发送
+```
+
+### 多账号会话隔离
+
+```python
+from curl_cffi import requests as curl_requests
+from dataclasses import dataclass, field
+import uuid
+
+@dataclass
+class AccountSession:
+    """单个账号的完整会话环境"""
+    account_id: str
+    proxy: str
+    impersonate: str = "chrome131"
+    session: curl_requests.Session = field(default=None, repr=False)
+    cookie_time: float = 0
+
+    def __post_init__(self):
+        self.session = curl_requests.Session(impersonate=self.impersonate)
+        self.session.proxies = {"http": self.proxy, "https": self.proxy}
+
+class SessionManager:
+    """多账号会话管理器"""
+
+    def __init__(self):
+        self.sessions: dict[str, AccountSession] = {}
+
+    def create(self, account_id, proxy, impersonate="chrome131"):
+        """为账号创建独立会话"""
+        s = AccountSession(
+            account_id=account_id,
+            proxy=proxy,
+            impersonate=impersonate,
+        )
+        self.sessions[account_id] = s
+        return s
+
+    def get(self, account_id) -> AccountSession | None:
+        return self.sessions.get(account_id)
+
+    def init_cookies(self, account_id, base_url):
+        """初始化账号的 WAF Cookie"""
+        import time
+        s = self.sessions[account_id]
+        s.session.get(base_url)
+        s.cookie_time = time.time()
+
+    def refresh_expired(self, base_url, max_age=1500):
+        """批量刷新过期 Cookie"""
+        import time
+        now = time.time()
+        for s in self.sessions.values():
+            if now - s.cookie_time > max_age:
+                s.session.get(base_url)
+                s.cookie_time = now
+
+# 使用
+manager = SessionManager()
+manager.create("user1", "http://user-sess1:pass@proxy.com:7777")
+manager.create("user2", "http://user-sess2:pass@proxy.com:7777")
+
+manager.init_cookies("user1", "https://target.com")
+resp = manager.get("user1").session.get("https://target.com/api/data")
+```
+
+### Cookie 持久化与恢复
+
+```python
+import json
+import time
+from pathlib import Path
+
+class CookiePersistence:
+    """Cookie 持久化，支持断点续传"""
+
+    def __init__(self, storage_dir="./cookies"):
+        self.storage_dir = Path(storage_dir)
+        self.storage_dir.mkdir(exist_ok=True)
+
+    def save(self, account_id, session, metadata=None):
+        """保存 session 的 Cookie 到文件"""
+        cookies = []
+        for name, value in session.cookies.items():
+            cookies.append({"name": name, "value": value})
+
+        data = {
+            "account_id": account_id,
+            "cookies": cookies,
+            "saved_at": time.time(),
+            "metadata": metadata or {},
+        }
+
+        path = self.storage_dir / f"{account_id}.json"
+        path.write_text(json.dumps(data, indent=2))
+
+    def load(self, account_id, session, max_age=1800):
+        """从文件恢复 Cookie 到 session"""
+        path = self.storage_dir / f"{account_id}.json"
+        if not path.exists():
+            return False
+
+        data = json.loads(path.read_text())
+
+        # 检查是否过期
+        age = time.time() - data["saved_at"]
+        if age > max_age:
+            path.unlink()  # 删除过期文件
+            return False
+
+        for c in data["cookies"]:
+            session.cookies.set(c["name"], c["value"])
+
+        return True
+
+    def cleanup(self, max_age=1800):
+        """清理过期的 Cookie 文件"""
+        now = time.time()
+        for path in self.storage_dir.glob("*.json"):
+            data = json.loads(path.read_text())
+            if now - data["saved_at"] > max_age:
+                path.unlink()
+```
+
+## 四、CSRF Token 管理
+
+```
+CSRF Token 也是会话的重要组成部分:
+
+获取方式:
+  1. 从 HTML 中提取 (meta 标签或 hidden input)
+  2. 从 Cookie 中读取 (如 Django 的 csrftoken)
+  3. 从专门的 API 端点获取
+  4. 从响应 Header 中获取
+
+生命周期:
+  → 通常与会话绑定
+  → 每次表单提交可能更新
+  → 过期后需要重新获取
+```
+
+```python
+import re
+
+class CSRFManager:
+    """CSRF Token 自动管理"""
+
+    def __init__(self, session):
+        self.session = session
+        self.token = None
+
+    def extract_from_html(self, html):
+        """从 HTML 中提取 CSRF Token"""
+        patterns = [
+            r'name="csrf[_-]?token"\s+(?:value|content)="([^"]+)"',
+            r'name="_token"\s+value="([^"]+)"',
+            r'<meta\s+name="csrf-token"\s+content="([^"]+)"',
+            r'"csrfToken"\s*:\s*"([^"]+)"',
+        ]
+        for pattern in patterns:
+            match = re.search(pattern, html, re.IGNORECASE)
+            if match:
+                self.token = match.group(1)
+                return self.token
+        return None
+
+    def extract_from_cookies(self, cookie_name="csrftoken"):
+        """从 Cookie 中提取 CSRF Token"""
+        token = self.session.cookies.get(cookie_name)
+        if token:
+            self.token = token
+        return token
+
+    def inject(self, headers=None, data=None):
+        """注入 CSRF Token 到请求"""
+        if not self.token:
+            return headers, data
+
+        if headers is not None:
+            headers["X-CSRFToken"] = self.token
+        if data is not None and isinstance(data, dict):
+            data["csrf_token"] = self.token
+
+        return headers, data
+```
+
+## 五、实战: 完整会话流程
+
+```python
+# 完整的会话管理流程示例
+
+from curl_cffi import requests as curl_requests
+
+class FullSessionWorkflow:
+    """完整会话工作流: Cookie 获取 → 维护 → 请求"""
+
+    def __init__(self, base_url, proxy=None, impersonate="chrome131"):
+        self.base_url = base_url
+        self.session = curl_requests.Session(impersonate=impersonate)
+        if proxy:
+            self.session.proxies = {"http": proxy, "https": proxy}
+        self.csrf = CSRFManager(self.session)
+
+    def initialize(self):
+        """第 1 步: 获取初始 Cookie + CSRF"""
+        resp = self.session.get(self.base_url)
+
+        if resp.status_code == 503:
+            raise Exception("需要浏览器通过 JS Challenge")
+
+        # 提取 CSRF
+        self.csrf.extract_from_html(resp.text)
+        self.csrf.extract_from_cookies()
+
+        return resp.status_code == 200
+
+    def login(self, username, password, login_url=None):
+        """第 2 步: 登录获取会话 Cookie"""
+        url = login_url or f"{self.base_url}/login"
+
+        headers = {
+            "Referer": self.base_url,
+            "Origin": self.base_url,
+        }
+        data = {"username": username, "password": password}
+        headers, data = self.csrf.inject(headers, data)
+
+        resp = self.session.post(url, json=data, headers=headers)
+
+        # 登录后更新 CSRF
+        if resp.status_code == 200:
+            self.csrf.extract_from_cookies()
+
+        return resp
+
+    def api_request(self, method, path, **kwargs):
+        """第 3 步: 带完整会话的 API 请求"""
+        url = f"{self.base_url}{path}"
+
+        headers = kwargs.pop("headers", {})
+        headers.update({
+            "Referer": self.base_url,
+            "Sec-Fetch-Site": "same-origin",
+            "Sec-Fetch-Mode": "cors",
+            "Sec-Fetch-Dest": "empty",
+        })
+        headers, _ = self.csrf.inject(headers)
+
+        return self.session.request(method, url, headers=headers, **kwargs)
+
+# 使用
+workflow = FullSessionWorkflow(
+    "https://target.com",
+    proxy="http://user:pass@proxy.com:7777"
+)
+workflow.initialize()
+workflow.login("[email]", "[password]")
+resp = workflow.api_request("GET", "/api/user/profile")
+```
+
+## 六、Cookie 调试技巧
+
+```
+1. 查看当前 Cookie
+   session.cookies.jar  # 查看所有 Cookie
+
+2. 对比浏览器 Cookie
+   → DevTools → Application → Cookies
+   → 对比自动化获取的 Cookie 是否完整
+
+3. 常见问题排查
+   → 403: 检查 __cf_bm 是否存在且未过期
+   → 重复 Challenge: Cookie 与 TLS 指纹不匹配
+   → 登录态丢失: Session Cookie 过期或被覆盖
+
+4. mitmproxy 抓包对比
+   → 浏览器正常访问一次，记录 Cookie 链
+   → 自动化访问一次，对比差异
+   → 找出缺失或不一致的 Cookie
+```

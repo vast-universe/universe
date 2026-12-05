@@ -1,0 +1,515 @@
+---
+title: Stripe 支付绑卡自动化（测试环境）
+description: 在 Stripe 测试环境中自动化绑卡/订阅流程的完整技术解析
+date: 2025-01-07
+tags: ['支付', 'Stripe', '自动化', '测试']
+---
+
+# Stripe 支付绑卡自动化（测试环境）
+
+本文在 Stripe 测试环境（`pk_test_xxx`）中演示如何自动化"绑卡 → 创建订阅"的完整流程。所有卡号均为 Stripe 官方测试卡号。
+
+前置知识：[逆向教程](./reverse-engineering-tutorial) | 关联项目：[ChatGPT Register](../projects/chatgpt-register)
+
+## Stripe 支付架构
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│                  Stripe 支付架构 (PCI 合规)                    │
+├──────────────────────────────────────────────────────────────┤
+│                                                              │
+│  浏览器                                                       │
+│    │                                                         │
+│    │ ① 用户在 Stripe Elements (iframe) 中输入卡号             │
+│    │    → 卡号在 iframe 内，商户 JS 无法读取                   │
+│    │                                                         │
+│    │ ② Stripe.js 直接把卡号发给 Stripe 服务器                 │
+│    │    POST https://api.stripe.com/v1/payment_methods       │
+│    │    Authorization: Bearer pk_test_xxx (publishable key)  │
+│    │    → 返回 pm_xxx (PaymentMethod ID)                     │
+│    │                                                         │
+│    │ ③ 商户前端把 pm_xxx 发给商户后端                          │
+│    │    → 商户从头到尾不碰卡号，只拿到 token                   │
+│    │                                                         │
+│  商户后端                                                     │
+│    │                                                         │
+│    │ ④ 用 pm_xxx + sk_test_xxx 创建 Subscription             │
+│    │    POST https://api.stripe.com/v1/subscriptions         │
+│    │    → 如果需要 3DS → 返回 client_secret                  │
+│    │                                                         │
+│  Stripe 服务器                                                │
+│    │                                                         │
+│    │ ⑤ 扣款 / 3D Secure 验证 / 返回结果                      │
+│    │                                                         │
+└──────────────────────────────────────────────────────────────┘
+
+关键点:
+  → 卡号只在 Stripe iframe 和 Stripe 服务器之间传输
+  → 商户服务器只接触 pm_xxx token
+  → 自动化绑卡 = 直接调 Stripe API 创建 PaymentMethod
+```
+
+## 逆向分析：抓包绑卡流程
+
+### 用 DevTools 录制真实绑卡请求
+
+```
+打开 DevTools Network → 操作绑卡 → 筛选关键请求:
+
+1. POST https://api.stripe.com/v1/payment_methods
+   → Stripe.js 发出，创建 PaymentMethod
+   → 请求体 (form-urlencoded):
+     type=card
+     card[number]=4242424242424242
+     card[exp_month]=12
+     card[exp_year]=2027
+     card[cvc]=123
+     billing_details[name]=Test User
+     billing_details[address][postal_code]=10001
+     billing_details[address][country]=US
+     key=pk_test_xxx
+   → 响应: {"id": "pm_xxx", "object": "payment_method", ...}
+
+2. POST https://api.stripe.com/v1/setup_intents/{si_xxx}/confirm
+   (或 /v1/payment_intents/{pi_xxx}/confirm)
+   → 确认绑卡/支付意图
+   → 请求体:
+     payment_method=pm_xxx
+     client_secret=si_xxx_secret_xxx
+   → 响应: {"status": "succeeded"} 或 {"status": "requires_action"}
+
+3. 商户侧 API (各平台不同)
+   → 把 pm_xxx 提交给商户后端
+   → 商户后端用 sk_test_xxx 创建 Customer / Subscription
+```
+
+### 参数来源分析
+
+```
+静态参数 (写死):
+  type=card                    → 固定值
+  card[number]                 → 测试卡号
+  card[exp_month/year/cvc]     → 测试值
+
+动态参数:
+  key=pk_test_xxx              → 从商户页面 JS 中提取
+  client_secret=si_xxx_secret  → 从商户后端 API 响应中获取
+  payment_method=pm_xxx        → 从步骤 1 的响应中获取
+```
+
+## Stripe 测试卡号
+
+```
+┌──────────────────────┬──────────────────────────────────┐
+│ 卡号                  │ 行为                              │
+├──────────────────────┼──────────────────────────────────┤
+│ 4242 4242 4242 4242  │ 成功                              │
+│ 4000 0025 0000 3155  │ 需要 3D Secure 验证               │
+│ 4000 0000 0000 3220  │ 3DS2 验证                         │
+│ 4000 0000 0000 9995  │ 余额不足 (insufficient_funds)     │
+│ 4000 0000 0000 0002  │ 被拒绝 (generic_decline)          │
+│ 4000 0000 0000 0069  │ 过期卡 (expired_card)             │
+│ 4000 0000 0000 0127  │ CVC 错误 (incorrect_cvc)          │
+│ 4000 0000 0000 0119  │ 处理错误 (processing_error)       │
+│ 5555 5555 5555 4444  │ Mastercard 成功                   │
+│ 3782 822463 10005    │ Amex 成功                         │
+│ 6011 1111 1111 1117  │ Discover 成功                     │
+└──────────────────────┴──────────────────────────────────┘
+
+通用测试值:
+  exp_month: 任意未来月份 (如 12)
+  exp_year:  任意未来年份 (如 2027)
+  cvc:       任意 3 位数 (如 123)，Amex 为 4 位 (1234)
+```
+
+## 自动化实现
+
+### 方式 1：直接调 Stripe API（纯 HTTP）
+
+不需要 Stripe SDK，直接构造 HTTP 请求：
+
+```python
+import requests
+
+STRIPE_PK = "pk_test_xxx"  # 从商户页面提取的 publishable key
+STRIPE_SK = "sk_test_xxx"  # 测试环境的 secret key (仅后端使用)
+
+# ─── 步骤 1: 创建 PaymentMethod (模拟前端 Stripe.js) ───
+
+def create_payment_method(card_number="4242424242424242",
+                          exp_month=12, exp_year=2027, cvc="123"):
+    resp = requests.post(
+        "https://api.stripe.com/v1/payment_methods",
+        auth=(STRIPE_PK, ""),  # publishable key 作为 Basic Auth
+        data={
+            "type": "card",
+            "card[number]": card_number,
+            "card[exp_month]": exp_month,
+            "card[exp_year]": exp_year,
+            "card[cvc]": cvc,
+            "billing_details[name]": "Test User",
+            "billing_details[address][country]": "US",
+            "billing_details[address][postal_code]": "10001",
+        },
+    )
+    data = resp.json()
+    if "error" in data:
+        raise Exception(f"创建 PaymentMethod 失败: {data['error']['message']}")
+    return data["id"]  # pm_xxx
+
+# ─── 步骤 2: 创建 Customer + 绑定卡片 (模拟后端) ───
+
+def create_customer_with_card(pm_id, email="test@example.com"):
+    # 创建 Customer
+    customer = requests.post(
+        "https://api.stripe.com/v1/customers",
+        auth=(STRIPE_SK, ""),
+        data={"email": email, "payment_method": pm_id},
+    ).json()
+
+    # 设为默认支付方式
+    requests.post(
+        f"https://api.stripe.com/v1/customers/{customer['id']}",
+        auth=(STRIPE_SK, ""),
+        data={"invoice_settings[default_payment_method]": pm_id},
+    )
+    return customer["id"]  # cus_xxx
+
+# ─── 步骤 3: 创建订阅 ───
+
+def create_subscription(customer_id, price_id):
+    resp = requests.post(
+        "https://api.stripe.com/v1/subscriptions",
+        auth=(STRIPE_SK, ""),
+        data={
+            "customer": customer_id,
+            "items[0][price]": price_id,
+            "payment_behavior": "default_incomplete",
+            "expand[]": "latest_invoice.payment_intent",
+        },
+    ).json()
+
+    status = resp.get("status")
+    if status == "active":
+        return {"status": "success", "subscription_id": resp["id"]}
+
+    # 需要确认 (3DS 等)
+    payment_intent = resp.get("latest_invoice", {}).get("payment_intent", {})
+    if payment_intent.get("status") == "requires_action":
+        return {
+            "status": "requires_action",
+            "client_secret": payment_intent["client_secret"],
+        }
+
+    return {"status": status, "raw": resp}
+
+# ─── 完整流程 ───
+
+pm_id = create_payment_method()
+print(f"PaymentMethod: {pm_id}")
+
+customer_id = create_customer_with_card(pm_id)
+print(f"Customer: {customer_id}")
+
+result = create_subscription(customer_id, "price_xxx")
+print(f"Subscription: {result}")
+```
+
+### 方式 2：用 Stripe Python SDK
+
+```bash
+$ pip install stripe
+```
+
+```python
+import stripe
+
+stripe.api_key = "sk_test_xxx"
+
+# 步骤 1: 创建 PaymentMethod
+pm = stripe.PaymentMethod.create(
+    type="card",
+    card={
+        "number": "4242424242424242",
+        "exp_month": 12,
+        "exp_year": 2027,
+        "cvc": "123",
+    },
+    billing_details={
+        "name": "Test User",
+        "address": {"country": "US", "postal_code": "10001"},
+    },
+)
+
+# 步骤 2: 创建 Customer 并绑卡
+customer = stripe.Customer.create(
+    email="test@example.com",
+    payment_method=pm.id,
+    invoice_settings={"default_payment_method": pm.id},
+)
+
+# 步骤 3: 创建订阅
+subscription = stripe.Subscription.create(
+    customer=customer.id,
+    items=[{"price": "price_xxx"}],
+    payment_behavior="default_incomplete",
+    expand=["latest_invoice.payment_intent"],
+)
+
+print(f"Status: {subscription.status}")
+# active → 成功
+# incomplete → 需要确认 (3DS)
+```
+
+### 方式 3：模拟商户前端流程（SetupIntent）
+
+很多商户用 SetupIntent 来"先绑卡不扣款"：
+
+```python
+import requests
+
+STRIPE_SK = "sk_test_xxx"
+STRIPE_PK = "pk_test_xxx"
+
+# ─── 后端: 创建 SetupIntent ───
+
+si = requests.post(
+    "https://api.stripe.com/v1/setup_intents",
+    auth=(STRIPE_SK, ""),
+    data={"payment_method_types[]": "card"},
+).json()
+
+client_secret = si["client_secret"]
+print(f"SetupIntent: {si['id']}, secret: {client_secret}")
+
+# ─── 前端: 创建 PaymentMethod + 确认 SetupIntent ───
+
+# 1. 创建 PaymentMethod (用 publishable key)
+pm = requests.post(
+    "https://api.stripe.com/v1/payment_methods",
+    auth=(STRIPE_PK, ""),
+    data={
+        "type": "card",
+        "card[number]": "4242424242424242",
+        "card[exp_month]": 12,
+        "card[exp_year]": 2027,
+        "card[cvc]": "123",
+    },
+).json()
+
+# 2. 确认 SetupIntent (用 publishable key + client_secret)
+confirm = requests.post(
+    f"https://api.stripe.com/v1/setup_intents/{si['id']}/confirm",
+    auth=(STRIPE_PK, ""),
+    data={
+        "payment_method": pm["id"],
+        "client_secret": client_secret,
+    },
+).json()
+
+print(f"Confirm status: {confirm['status']}")
+# succeeded → 绑卡成功，后续可以用这个 PaymentMethod 扣款
+# requires_action → 需要 3DS 验证
+```
+
+## 处理 3D Secure 验证
+
+用测试卡 `4000 0025 0000 3155` 会触发 3DS：
+
+```python
+# 确认后返回 requires_action
+confirm = requests.post(
+    f"https://api.stripe.com/v1/setup_intents/{si_id}/confirm",
+    auth=(STRIPE_PK, ""),
+    data={"payment_method": pm_id, "client_secret": client_secret},
+).json()
+
+if confirm["status"] == "requires_action":
+    # 获取 3DS 验证 URL
+    redirect_url = confirm["next_action"]["redirect_to_url"]["url"]
+    print(f"3DS 验证页面: {redirect_url}")
+
+    # 在测试环境中:
+    #   → 访问 redirect_url 会显示 Stripe 的测试 3DS 页面
+    #   → 页面上有 "Complete" 和 "Fail" 按钮
+    #   → 点击 "Complete" 自动完成验证
+
+    # 自动化处理 (Playwright):
+    from playwright.sync_api import sync_playwright
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page()
+        page.goto(redirect_url)
+        # Stripe 测试 3DS 页面有一个 "Complete authentication" 按钮
+        page.click("text=Complete")
+        page.wait_for_url("**/return_url**", timeout=10000)
+        browser.close()
+
+    # 验证完成后，重新查询 SetupIntent 状态
+    si_updated = requests.get(
+        f"https://api.stripe.com/v1/setup_intents/{si_id}",
+        auth=(STRIPE_SK, ""),
+    ).json()
+    print(f"3DS 后状态: {si_updated['status']}")
+    # → succeeded
+```
+
+## 提取商户的 Stripe Publishable Key
+
+自动化绑卡的前提是拿到商户的 `pk_test_xxx` 或 `pk_live_xxx`：
+
+```
+方法 1: 搜索页面 JS
+  DevTools → Sources → Ctrl+Shift+F
+  → 搜索 "pk_test_" 或 "pk_live_"
+  → 通常在 Stripe.js 初始化代码中
+
+方法 2: 拦截网络请求
+  DevTools → Network → 筛选 "api.stripe.com"
+  → 查看请求的 Authorization header
+  → Bearer pk_test_xxx
+
+方法 3: 搜索 HTML
+  查看页面源码 → 搜索 "publishableKey" 或 "pk_"
+  → 有时直接写在 <script> 标签或 data 属性中
+```
+
+```python
+# 自动提取 publishable key
+import re
+from curl_cffi import requests as curl_requests
+
+session = curl_requests.Session(impersonate="chrome131")
+resp = session.get("https://target.com/billing")
+
+# 从 HTML/JS 中提取
+pk_match = re.search(r'pk_(test|live)_[A-Za-z0-9]+', resp.text)
+if pk_match:
+    publishable_key = pk_match.group(0)
+    print(f"Found: {publishable_key}")
+```
+
+## 完整自动化流程（测试环境）
+
+把所有步骤串起来：
+
+```python
+import requests
+import re
+from curl_cffi import requests as curl_requests
+
+class StripeBindCard:
+    def __init__(self, pk_key, sk_key=None):
+        self.pk = pk_key
+        self.sk = sk_key
+
+    def create_payment_method(self, card):
+        """用 publishable key 创建 PaymentMethod"""
+        resp = requests.post(
+            "https://api.stripe.com/v1/payment_methods",
+            auth=(self.pk, ""),
+            data={
+                "type": "card",
+                "card[number]": card["number"],
+                "card[exp_month]": card["exp_month"],
+                "card[exp_year]": card["exp_year"],
+                "card[cvc]": card["cvc"],
+                "billing_details[name]": card.get("name", "Test User"),
+                "billing_details[address][country]": card.get("country", "US"),
+                "billing_details[address][postal_code]": card.get("zip", "10001"),
+            },
+        ).json()
+        if "error" in resp:
+            return None, resp["error"]["message"]
+        return resp["id"], None
+
+    def confirm_setup_intent(self, si_id, client_secret, pm_id):
+        """确认 SetupIntent (绑卡不扣款)"""
+        resp = requests.post(
+            f"https://api.stripe.com/v1/setup_intents/{si_id}/confirm",
+            auth=(self.pk, ""),
+            data={
+                "payment_method": pm_id,
+                "client_secret": client_secret,
+            },
+        ).json()
+        return resp.get("status"), resp
+
+    def confirm_payment_intent(self, pi_id, client_secret, pm_id):
+        """确认 PaymentIntent (绑卡并扣款)"""
+        resp = requests.post(
+            f"https://api.stripe.com/v1/payment_intents/{pi_id}/confirm",
+            auth=(self.pk, ""),
+            data={
+                "payment_method": pm_id,
+                "client_secret": client_secret,
+            },
+        ).json()
+        return resp.get("status"), resp
+
+
+# ─── 测试 ───
+
+TEST_CARDS = [
+    {"number": "4242424242424242", "exp_month": 12, "exp_year": 2027,
+     "cvc": "123", "label": "Visa 成功"},
+    {"number": "5555555555554444", "exp_month": 12, "exp_year": 2027,
+     "cvc": "123", "label": "Mastercard 成功"},
+    {"number": "4000002500003155", "exp_month": 12, "exp_year": 2027,
+     "cvc": "123", "label": "需要 3DS"},
+    {"number": "4000000000009995", "exp_month": 12, "exp_year": 2027,
+     "cvc": "123", "label": "余额不足"},
+]
+
+binder = StripeBindCard(pk_key="pk_test_xxx")
+
+for card in TEST_CARDS:
+    pm_id, err = binder.create_payment_method(card)
+    if err:
+        print(f"  [{card['label']}] 失败: {err}")
+    else:
+        print(f"  [{card['label']}] PaymentMethod: {pm_id}")
+```
+
+## 与 ChatGPT 注册流程的对比
+
+```
+┌──────────────┬──────────────────────┬──────────────────────┐
+│              │ ChatGPT 注册          │ Stripe 绑卡           │
+├──────────────┼──────────────────────┼──────────────────────┤
+│ 核心难点      │ Sentinel PoW 逆向    │ 提取 publishable key │
+│ TLS 检测      │ 严格 (Cloudflare)    │ 宽松 (Stripe API)    │
+│ 动态参数      │ CSRF + PKCE + PoW   │ client_secret        │
+│ 3DS 验证      │ 无                   │ 可能需要             │
+│ 反检测难度    │ 高                   │ 低                   │
+│ 自动化难度    │ ★★★★★              │ ★★☆☆☆              │
+└──────────────┴──────────────────────┴──────────────────────┘
+
+Stripe 绑卡比注册流程简单得多:
+  → Stripe API 本身就是给程序调用的，不做 TLS 指纹检测
+  → 用普通 requests 就能调通，不需要 curl-cffi
+  → 难点在商户侧: 获取 client_secret 需要理解商户的 API
+  → 3DS 是唯一需要浏览器自动化的环节
+```
+
+## 注意事项
+
+```
+测试环境 vs 生产环境:
+  pk_test_xxx → 只接受测试卡号，不会真实扣款
+  pk_live_xxx → 只接受真实卡号，会真实扣款
+
+  本文所有代码仅在 test mode 下验证
+  切换到 live mode 需要真实卡号和真实商户账户
+
+Stripe API 限流:
+  测试环境: 25 次/秒 (宽松)
+  生产环境: 100 次/秒 (按账户)
+  → 批量测试时注意控制频率
+
+Webhook 验证:
+  商户通常通过 Webhook 接收支付结果
+  测试时可以用 Stripe CLI 转发:
+  $ stripe listen --forward-to localhost:3000/webhook
+```

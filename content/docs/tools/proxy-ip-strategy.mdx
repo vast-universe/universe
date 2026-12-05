@@ -1,0 +1,371 @@
+---
+title: 代理与 IP 策略
+description: 住宅代理、数据中心代理、IP 轮换策略与代理池工程化实践
+date: 2025-01-10
+tags: ['代理', 'IP', '反检测', '自动化']
+---
+
+# 代理与 IP 策略
+
+IP 是反检测体系的基础层。同一 IP 高频请求必然被拦截，代理策略直接决定自动化的成功率和成本。
+
+## 代理类型
+
+```
+┌──────────────┬──────────────┬──────────────┬──────────────┐
+│              │ 数据中心代理   │ 住宅代理      │ 移动代理      │
+├──────────────┼──────────────┼──────────────┼──────────────┤
+│ IP 来源       │ 云服务器机房  │ 家庭宽带      │ 4G/5G 基站   │
+│ 信誉度        │ 低           │ 高            │ 最高          │
+│ 速度          │ 快 (1-10ms)  │ 中 (50-200ms)│ 慢 (100-500ms)│
+│ 价格          │ $0.5-2/GB   │ $5-15/GB     │ $20-50/GB    │
+│ 被检测概率    │ 高           │ 低            │ 极低          │
+│ 适用场景      │ 无 WAF 的 API│ Cloudflare 站│ 高风控平台    │
+│ IP 池大小     │ 数千         │ 数百万        │ 数十万        │
+└──────────────┴──────────────┴──────────────┴──────────────┘
+
+选择原则:
+  → 目标无 WAF → 数据中心代理 (便宜快速)
+  → 目标有 Cloudflare → 住宅代理 (必须)
+  → 目标有严格风控 (银行/支付) → 移动代理
+```
+
+## 代理协议
+
+```python
+# HTTP 代理
+proxy = "http://user:pass@proxy.example.com:8080"
+
+# HTTPS 代理 (代理本身支持 TLS)
+proxy = "https://user:pass@proxy.example.com:8443"
+
+# SOCKS5 代理 (支持 TCP 层代理，更通用)
+proxy = "socks5://user:pass@proxy.example.com:1080"
+
+# 使用方式
+from curl_cffi import requests as curl_requests
+
+session = curl_requests.Session(impersonate="chrome131")
+session.proxies = {
+    "http": proxy,
+    "https": proxy,
+}
+
+# 或者单次请求指定
+resp = session.get("https://target.com", proxies={"https": proxy})
+```
+
+## 代理提供商
+
+```
+┌──────────────┬──────────┬──────────────┬──────────────────┐
+│ 提供商        │ 类型      │ 价格          │ 特点              │
+├──────────────┼──────────┼──────────────┼──────────────────┤
+│ Bright Data  │ 住宅/DC  │ $8.4/GB      │ 最大 IP 池 (7200万)│
+│ Oxylabs      │ 住宅/DC  │ $8/GB        │ 企业级，稳定       │
+│ Smartproxy   │ 住宅     │ $7/GB        │ 性价比高           │
+│ IPRoyal      │ 住宅/DC  │ $5.5/GB      │ 静态住宅可选       │
+│ IPIDEA       │ 住宅     │ $4/GB        │ 国内友好           │
+│ 922proxy     │ 住宅     │ $3.5/GB      │ 国内常用           │
+│ Webshare     │ DC       │ $0.5/GB      │ 便宜，适合无 WAF   │
+│ ProxyRack    │ 混合     │ $50/月       │ 不限流量           │
+└──────────────┴──────────┴──────────────┴──────────────────┘
+```
+
+## IP 轮换策略
+
+### 1. 每请求轮换 (Rotating)
+
+```python
+# 大多数住宅代理提供商支持 rotating 端口
+# 每次连接自动分配不同 IP
+
+proxy = "http://user:pass@gate.smartproxy.com:7777"
+# 每次请求都是不同 IP
+
+# 或者通过 session ID 控制
+# 同一 session ID = 同一 IP (粘性会话)
+proxy = "http://user-session-abc123:pass@gate.smartproxy.com:7777"
+```
+
+### 2. 粘性会话 (Sticky Session)
+
+```python
+# 注册流程需要多步请求用同一 IP
+# 用 session ID 绑定 IP
+
+import uuid
+
+def get_sticky_proxy(duration_minutes=10):
+    """生成粘性会话代理 URL"""
+    session_id = uuid.uuid4().hex[:12]
+    return f"http://user-session-{session_id}:pass@gate.provider.com:7777"
+
+# 同一个 worker 全程用同一个代理
+proxy = get_sticky_proxy()
+session = curl_requests.Session(impersonate="chrome131")
+session.proxies = {"http": proxy, "https": proxy}
+
+# 这个 session 的所有请求都走同一个 IP
+session.get("https://target.com/step1")
+session.post("https://target.com/step2", json={...})
+session.post("https://target.com/step3", json={...})
+```
+
+### 3. 地理定向 (Geo-targeting)
+
+```python
+# 指定代理 IP 的国家/城市
+# 避免 "美国网站用日本 IP" 的异常
+
+# Bright Data 格式
+proxy = "http://user-country-us-state-california:pass@brd.superproxy.io:22225"
+
+# Smartproxy 格式
+proxy = "http://user:pass@us.smartproxy.com:10001"  # 美国
+proxy = "http://user:pass@jp.smartproxy.com:10001"  # 日本
+
+# 选择策略:
+#   目标是美国服务 → 用美国 IP
+#   目标是全球服务 → 用目标用户常见的国家
+#   ChatGPT → 美国/欧洲 IP (部分地区被封)
+```
+
+## 代理池实现
+
+### 线程安全的负载均衡代理池
+
+```python
+import threading
+import random
+from dataclasses import dataclass, field
+
+@dataclass
+class ProxyState:
+    url: str
+    active_count: int = 0       # 当前使用中的连接数
+    total_requests: int = 0     # 总请求数
+    fail_count: int = 0         # 连续失败次数
+    disabled: bool = False      # 是否被禁用
+
+class ProxyPool:
+    def __init__(self, proxies: list[str], max_fails=5):
+        self._lock = threading.Lock()
+        self._proxies = [ProxyState(url=p) for p in proxies]
+        self._max_fails = max_fails
+
+    def acquire(self) -> str | None:
+        """获取负载最低的可用代理"""
+        with self._lock:
+            available = [p for p in self._proxies if not p.disabled]
+            if not available:
+                return None
+            # 选择当前活跃连接最少的
+            proxy = min(available, key=lambda p: p.active_count)
+            proxy.active_count += 1
+            proxy.total_requests += 1
+            return proxy.url
+
+    def release(self, proxy_url: str, success: bool = True):
+        """释放代理，更新状态"""
+        with self._lock:
+            for p in self._proxies:
+                if p.url == proxy_url:
+                    p.active_count = max(0, p.active_count - 1)
+                    if success:
+                        p.fail_count = 0
+                    else:
+                        p.fail_count += 1
+                        if p.fail_count >= self._max_fails:
+                            p.disabled = True
+                    break
+
+    def stats(self) -> list[dict]:
+        """返回代理池状态"""
+        with self._lock:
+            return [
+                {"url": p.url[:30] + "...", "active": p.active_count,
+                 "total": p.total_requests, "fails": p.fail_count,
+                 "disabled": p.disabled}
+                for p in self._proxies
+            ]
+
+# 使用
+pool = ProxyPool([
+    "http://user:pass@proxy1.com:8080",
+    "http://user:pass@proxy2.com:8080",
+    "http://user:pass@proxy3.com:8080",
+])
+
+proxy = pool.acquire()
+try:
+    resp = session.get("https://target.com", proxies={"https": proxy})
+    pool.release(proxy, success=resp.status_code == 200)
+except Exception:
+    pool.release(proxy, success=False)
+```
+
+### 自动故障转移
+
+```python
+class ResilientSession:
+    """带代理故障转移的请求会话"""
+
+    def __init__(self, pool: ProxyPool, impersonate="chrome131", max_retries=3):
+        self.pool = pool
+        self.impersonate = impersonate
+        self.max_retries = max_retries
+
+    def request(self, method, url, **kwargs):
+        last_error = None
+
+        for attempt in range(self.max_retries):
+            proxy = self.pool.acquire()
+            if not proxy:
+                raise Exception("代理池耗尽")
+
+            session = curl_requests.Session(impersonate=self.impersonate)
+            session.proxies = {"http": proxy, "https": proxy}
+
+            try:
+                resp = session.request(method, url, timeout=30, **kwargs)
+                if resp.status_code == 403:
+                    # IP 被拦截，换代理重试
+                    self.pool.release(proxy, success=False)
+                    continue
+                self.pool.release(proxy, success=True)
+                return resp
+            except Exception as e:
+                self.pool.release(proxy, success=False)
+                last_error = e
+
+        raise last_error or Exception(f"{self.max_retries} 次重试均失败")
+```
+
+## 代理验证与测试
+
+```python
+import concurrent.futures
+from curl_cffi import requests as curl_requests
+
+def test_proxy(proxy_url, test_url="https://httpbin.org/ip", timeout=10):
+    """测试单个代理是否可用"""
+    try:
+        session = curl_requests.Session(impersonate="chrome131")
+        resp = session.get(test_url, proxies={"https": proxy_url}, timeout=timeout)
+        if resp.status_code == 200:
+            ip = resp.json().get("origin", "unknown")
+            return {"proxy": proxy_url, "status": "ok", "ip": ip,
+                    "latency_ms": resp.elapsed.total_seconds() * 1000}
+    except Exception as e:
+        return {"proxy": proxy_url, "status": "fail", "error": str(e)}
+
+def batch_test_proxies(proxies, max_workers=20):
+    """并发测试代理列表"""
+    results = {"ok": [], "fail": []}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+        futures = {executor.submit(test_proxy, p): p for p in proxies}
+        for future in concurrent.futures.as_completed(futures):
+            result = future.result()
+            if result and result["status"] == "ok":
+                results["ok"].append(result)
+            else:
+                results["fail"].append(result)
+
+    print(f"可用: {len(results['ok'])} / {len(proxies)}")
+    for r in sorted(results["ok"], key=lambda x: x.get("latency_ms", 9999)):
+        print(f"  {r['ip']:>15} | {r['latency_ms']:.0f}ms | {r['proxy'][:40]}")
+    return results
+```
+
+## IP 信誉检测
+
+```python
+# 检测代理 IP 是否被标记为数据中心/代理
+
+def check_ip_reputation(proxy_url):
+    """检测 IP 信誉"""
+    session = curl_requests.Session(impersonate="chrome131")
+    proxies = {"https": proxy_url}
+
+    checks = {}
+
+    # 1. 基础 IP 信息
+    try:
+        r = session.get("https://ipinfo.io/json", proxies=proxies, timeout=10)
+        data = r.json()
+        checks["ip"] = data.get("ip")
+        checks["org"] = data.get("org", "")  # 包含 "hosting" → 数据中心
+        checks["country"] = data.get("country")
+    except Exception:
+        pass
+
+    # 2. Cloudflare 检测
+    try:
+        r = session.get("https://www.cloudflare.com/cdn-cgi/trace",
+                        proxies=proxies, timeout=10)
+        for line in r.text.strip().split("\n"):
+            if line.startswith("ip="):
+                checks["cf_ip"] = line.split("=")[1]
+    except Exception:
+        pass
+
+    # 3. 判断是否数据中心 IP
+    org = checks.get("org", "").lower()
+    dc_keywords = ["hosting", "cloud", "server", "data center",
+                   "amazon", "google", "microsoft", "digitalocean",
+                   "vultr", "linode", "ovh", "hetzner"]
+    checks["is_datacenter"] = any(kw in org for kw in dc_keywords)
+
+    return checks
+```
+
+## 成本优化
+
+```
+策略 1: 分层代理
+  → 首页/静态资源 → 数据中心代理 (便宜)
+  → API 请求 → 住宅代理 (贵但必要)
+  → 节省 60-70% 流量费用
+
+策略 2: 本地缓存
+  → 缓存不变的响应 (JS/CSS/图片)
+  → 只对动态 API 走代理
+  → 减少代理流量消耗
+
+策略 3: 请求压缩
+  → Accept-Encoding: gzip, br
+  → 减少传输数据量
+  → 代理按流量计费时效果明显
+
+策略 4: 连接复用
+  → 用 Session 保持连接
+  → 避免每次请求都建立新 TCP/TLS 连接
+  → 减少延迟和代理连接数消耗
+
+成本估算 (住宅代理，$8/GB):
+  单次注册流程 ≈ 500KB 流量
+  1000 次注册 ≈ 500MB ≈ $4
+  10000 次注册 ≈ 5GB ≈ $40
+```
+
+## 自建代理
+
+```
+方案 1: VPS + Squid/3proxy
+  → 买多个 VPS (不同 IP)
+  → 安装 Squid 代理
+  → 适合固定 IP 场景
+  → 成本: $5-10/月/IP
+
+方案 2: 住宅出口
+  → 在住宅网络部署代理节点
+  → 通过 WireGuard/SSH 隧道回连
+  → IP 信誉最高
+  → 适合小规模高质量需求
+
+方案 3: 云函数出口
+  → AWS Lambda / Cloudflare Workers
+  → 每次调用 IP 不同
+  → 但 IP 段属于云服务商，信誉一般
+```

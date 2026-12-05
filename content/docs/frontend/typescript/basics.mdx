@@ -1,0 +1,139 @@
+---
+title: TypeScript 基础
+description: TypeScript 核心概念，类型系统入门
+date: 2024-12-22
+tags: ['TypeScript', '前端']
+---
+
+# TypeScript 基础
+
+TypeScript 是 JavaScript 的超集，添加了静态类型检查。
+
+## 基础类型
+
+```typescript
+// 基本类型
+let isDone: boolean = false
+let count: number = 42
+let name: string = 'Universe'
+
+// 数组
+let list: number[] = [1, 2, 3]
+let list2: Array<number> = [1, 2, 3]
+
+// 元组
+let tuple: [string, number] = ['hello', 10]
+
+// 枚举
+enum Color { Red, Green, Blue }
+let c: Color = Color.Green
+
+// any 和 unknown
+let notSure: any = 4
+let uncertain: unknown = 'maybe'
+
+// void, null, undefined
+function log(msg: string): void {
+  console.log(msg)
+}
+```
+
+## 接口
+
+定义对象的结构：
+
+```typescript
+interface User {
+  id: number
+  name: string
+  email?: string  // 可选属性
+  readonly createdAt: Date  // 只读属性
+}
+
+const user: User = {
+  id: 1,
+  name: '张三',
+  createdAt: new Date()
+}
+```
+
+## 类型别名
+
+```typescript
+type ID = string | number
+type Point = { x: number; y: number }
+
+// 联合类型
+type Status = 'pending' | 'success' | 'error'
+
+// 交叉类型
+type Employee = User & { department: string }
+```
+
+## 泛型
+
+创建可复用的组件：
+
+```typescript
+// 泛型函数
+function identity<T>(arg: T): T {
+  return arg
+}
+
+// 泛型接口
+interface Response<T> {
+  data: T
+  status: number
+}
+
+// 泛型约束
+function getLength<T extends { length: number }>(arg: T): number {
+  return arg.length
+}
+```
+
+## 类型推断
+
+TypeScript 会自动推断类型：
+
+```typescript
+let x = 3  // 推断为 number
+let arr = [1, 2, 3]  // 推断为 number[]
+
+// 最佳通用类型
+let zoo = [new Dog(), new Cat()]  // 推断为 (Dog | Cat)[]
+```
+
+## 类型断言
+
+告诉编译器你比它更了解类型：
+
+```typescript
+const input = document.getElementById('input') as HTMLInputElement
+// 或
+const input2 = <HTMLInputElement>document.getElementById('input')
+
+// 非空断言
+function process(value: string | null) {
+  console.log(value!.length)  // 断言 value 不为 null
+}
+```
+
+## 实用工具类型
+
+```typescript
+// Partial - 所有属性变为可选
+type PartialUser = Partial<User>
+
+// Required - 所有属性变为必需
+type RequiredUser = Required<User>
+
+// Pick - 选取部分属性
+type UserBasic = Pick<User, 'id' | 'name'>
+
+// Omit - 排除部分属性
+type UserWithoutId = Omit<User, 'id'>
+
+// Record - 构造对象类型
+type UserMap = Record<string, User>
+```

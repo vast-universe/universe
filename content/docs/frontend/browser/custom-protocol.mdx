@@ -1,0 +1,408 @@
+---
+title: 自定义协议注册
+description: Web 端自定义协议（URL Scheme）注册与唤起原理深度解析
+date: 2025-01-02
+tags: ['浏览器', '协议', '前端']
+---
+
+# 自定义协议注册
+
+自定义协议（Custom Protocol / URL Scheme）允许网页唤起本地应用程序。
+
+## 基本概念
+
+### 什么是自定义协议
+
+```
+myapp://action?param=value
+  │       │         │
+  │       │         └── 参数
+  │       └── 路径/动作
+  └── 协议名（Scheme）
+```
+
+常见的自定义协议：
+- `mailto:` - 邮件客户端
+- `tel:` - 电话
+- `vscode:` - VS Code
+- `slack:` - Slack
+- `weixin:` - 微信
+
+## 注册自定义协议
+
+### 使用 registerProtocolHandler
+
+Web 标准 API，允许网站注册为特定协议的处理程序：
+
+```javascript
+// 注册协议处理器
+navigator.registerProtocolHandler(
+  'web+myapp',           // 协议名（自定义协议需要 web+ 前缀）
+  'https://myapp.com/handle?url=%s',  // 处理 URL，%s 会被替换为完整协议 URL
+  'My App'               // 应用名称（已废弃，但某些浏览器仍需要）
+)
+```
+
+**限制：**
+- 自定义协议必须以 `web+` 开头
+- 只能在 HTTPS 页面注册
+- 需要用户交互触发
+- 处理 URL 必须与当前页面同源
+
+### 检测协议是否已注册
+
+```javascript
+// 目前没有标准 API 检测协议是否已注册
+// 只能通过尝试唤起来间接判断
+
+async function isProtocolRegistered(protocol) {
+  return new Promise((resolve) => {
+    const iframe = document.createElement('iframe')
+    iframe.style.display = 'none'
+    document.body.appendChild(iframe)
+
+    const timeout = setTimeout(() => {
+      resolve(false)
+      cleanup()
+    }, 2000)
+
+    const cleanup = () => {
+      clearTimeout(timeout)
+      document.body.removeChild(iframe)
+      window.removeEventListener('blur', onBlur)
+    }
+
+    const onBlur = () => {
+      resolve(true)
+      cleanup()
+    }
+
+    window.addEventListener('blur', onBlur)
+    iframe.src = `${protocol}://test`
+  })
+}
+```
+
+## 唤起本地应用
+
+### 基础唤起方式
+
+```javascript
+// 方式 1: 直接修改 location
+window.location.href = 'myapp://open?file=test.txt'
+
+// 方式 2: 使用 a 标签
+const link = document.createElement('a')
+link.href = 'myapp://open?file=test.txt'
+link.click()
+
+// 方式 3: 使用 iframe（静默唤起）
+const iframe = document.createElement('iframe')
+iframe.style.display = 'none'
+iframe.src = 'myapp://open?file=test.txt'
+document.body.appendChild(iframe)
+setTimeout(() => document.body.removeChild(iframe), 100)
+```
+
+### 带降级的唤起方案
+
+```javascript
+class ProtocolLauncher {
+  constructor(options = {}) {
+    this.timeout = options.timeout || 2500
+    this.fallbackUrl = options.fallbackUrl
+  }
+
+  launch(protocolUrl) {
+    return new Promise((resolve, reject) => {
+      const startTime = Date.now()
+      let isResolved = false
+
+      // 监听页面可见性变化（应用被唤起时页面会隐藏）
+      const handleVisibilityChange = () => {
+        if (document.hidden && !isResolved) {
+          isResolved = true
+          resolve({ success: true, method: 'visibility' })
+        }
+      }
+
+      // 监听窗口失焦
+      const handleBlur = () => {
+        if (!isResolved) {
+          isResolved = true
+          resolve({ success: true, method: 'blur' })
+        }
+      }
+
+      document.addEventListener('visibilitychange', handleVisibilityChange)
+      window.addEventListener('blur', handleBlur)
+
+      // 超时处理
+      const timer = setTimeout(() => {
+        if (!isResolved) {
+          isResolved = true
+          document.removeEventListener('visibilitychange', handleVisibilityChange)
+          window.removeEventListener('blur', handleBlur)
+
+          if (this.fallbackUrl) {
+            window.location.href = this.fallbackUrl
+          }
+          reject({ success: false, reason: 'timeout' })
+        }
+      }, this.timeout)
+
+      // 尝试唤起
+      this.tryLaunch(protocolUrl)
+
+      // 清理
+      setTimeout(() => {
+        document.removeEventListener('visibilitychange', handleVisibilityChange)
+        window.removeEventListener('blur', handleBlur)
+        clearTimeout(timer)
+      }, this.timeout + 100)
+    })
+  }
+
+  tryLaunch(url) {
+    // 优先使用 iframe 方式（不会产生历史记录）
+    const iframe = document.createElement('iframe')
+    iframe.style.cssText = 'display:none;width:0;height:0;'
+    iframe.src = url
+    document.body.appendChild(iframe)
+
+    setTimeout(() => {
+      if (iframe.parentNode) {
+        iframe.parentNode.removeChild(iframe)
+      }
+    }, 100)
+  }
+}
+
+// 使用
+const launcher = new ProtocolLauncher({
+  timeout: 2500,
+  fallbackUrl: 'https://myapp.com/download'
+})
+
+try {
+  await launcher.launch('myapp://open')
+  console.log('应用已唤起')
+} catch (e) {
+  console.log('唤起失败，已跳转下载页')
+}
+```
+
+## 不同浏览器的差异
+
+### Chrome
+
+```javascript
+// Chrome 支持 registerProtocolHandler
+// 但自定义协议需要 web+ 前缀
+navigator.registerProtocolHandler(
+  'web+myscheme',
+  'https://example.com/handler?url=%s'
+)
+
+// Chrome 77+ 支持检测协议处理器
+// 但需要用户授权
+```
+
+### Safari
+
+```javascript
+// Safari 不支持 registerProtocolHandler
+// 只能通过 iframe 或 location 唤起已注册的协议
+
+// Safari 的唤起检测更可靠
+function launchInSafari(url, fallback) {
+  const start = Date.now()
+
+  window.location.href = url
+
+  setTimeout(() => {
+    // Safari 中如果应用被唤起，这段代码不会执行
+    // 因为页面会被暂停
+    if (Date.now() - start < 2000) {
+      window.location.href = fallback
+    }
+  }, 1500)
+}
+```
+
+### Firefox
+
+```javascript
+// Firefox 支持 registerProtocolHandler
+// 会显示权限提示栏
+
+// Firefox 特有：可以查询已注册的处理器
+// 但这是非标准 API
+if ('mozIsLocallyAvailable' in navigator) {
+  // Firefox 特定逻辑
+}
+```
+
+## 安全考虑
+
+### 协议注入攻击
+
+```javascript
+// 危险：直接拼接用户输入
+const userInput = 'javascript:alert(1)'
+window.location.href = `myapp://${userInput}`  // XSS 风险
+
+// 安全：验证和编码
+function safeProtocolUrl(protocol, path, params) {
+  // 验证协议名
+  if (!/^[a-z][a-z0-9+.-]*$/i.test(protocol)) {
+    throw new Error('Invalid protocol')
+  }
+
+  // 编码参数
+  const encodedParams = new URLSearchParams(params).toString()
+  const encodedPath = encodeURIComponent(path)
+
+  return `${protocol}://${encodedPath}?${encodedParams}`
+}
+```
+
+### 防止协议滥用
+
+```javascript
+// 限制唤起频率
+class RateLimitedLauncher {
+  constructor(maxAttempts = 3, windowMs = 60000) {
+    this.attempts = []
+    this.maxAttempts = maxAttempts
+    this.windowMs = windowMs
+  }
+
+  canLaunch() {
+    const now = Date.now()
+    this.attempts = this.attempts.filter(t => now - t < this.windowMs)
+    return this.attempts.length < this.maxAttempts
+  }
+
+  launch(url) {
+    if (!this.canLaunch()) {
+      throw new Error('Rate limit exceeded')
+    }
+    this.attempts.push(Date.now())
+    window.location.href = url
+  }
+}
+```
+
+## 完整实现示例
+
+```javascript
+class UniversalProtocolHandler {
+  constructor(config) {
+    this.protocol = config.protocol
+    this.fallbackUrl = config.fallbackUrl
+    this.timeout = config.timeout || 2500
+    this.onSuccess = config.onSuccess || (() => {})
+    this.onFail = config.onFail || (() => {})
+  }
+
+  // 检测运行环境
+  detectEnvironment() {
+    const ua = navigator.userAgent
+    return {
+      isIOS: /iPad|iPhone|iPod/.test(ua),
+      isAndroid: /Android/.test(ua),
+      isChrome: /Chrome/.test(ua) && !/Edge/.test(ua),
+      isSafari: /Safari/.test(ua) && !/Chrome/.test(ua),
+      isFirefox: /Firefox/.test(ua),
+      isWeChat: /MicroMessenger/.test(ua),
+    }
+  }
+
+  // 生成协议 URL
+  buildUrl(action, params = {}) {
+    const query = new URLSearchParams(params).toString()
+    return `${this.protocol}://${action}${query ? '?' + query : ''}`
+  }
+
+  // 唤起应用
+  async open(action, params) {
+    const env = this.detectEnvironment()
+    const url = this.buildUrl(action, params)
+
+    // 微信内置浏览器不支持自定义协议
+    if (env.isWeChat) {
+      this.handleFallback('wechat_blocked')
+      return
+    }
+
+    try {
+      await this.tryOpen(url, env)
+      this.onSuccess({ action, params })
+    } catch (error) {
+      this.handleFallback(error.reason)
+    }
+  }
+
+  tryOpen(url, env) {
+    return new Promise((resolve, reject) => {
+      let resolved = false
+      const startTime = Date.now()
+
+      const done = (success, reason) => {
+        if (resolved) return
+        resolved = true
+        success ? resolve() : reject({ reason })
+      }
+
+      // 可见性变化检测
+      const onVisibilityChange = () => {
+        if (document.hidden) done(true)
+      }
+
+      // 失焦检测
+      const onBlur = () => done(true)
+
+      document.addEventListener('visibilitychange', onVisibilityChange)
+      window.addEventListener('blur', onBlur)
+
+      // 超时
+      setTimeout(() => {
+        document.removeEventListener('visibilitychange', onVisibilityChange)
+        window.removeEventListener('blur', onBlur)
+        done(false, 'timeout')
+      }, this.timeout)
+
+      // 执行唤起
+      if (env.isIOS && env.isSafari) {
+        window.location.href = url
+      } else {
+        const iframe = document.createElement('iframe')
+        iframe.style.display = 'none'
+        iframe.src = url
+        document.body.appendChild(iframe)
+        setTimeout(() => iframe.remove(), 100)
+      }
+    })
+  }
+
+  handleFallback(reason) {
+    this.onFail({ reason })
+    if (this.fallbackUrl) {
+      window.location.href = this.fallbackUrl
+    }
+  }
+}
+
+// 使用示例
+const handler = new UniversalProtocolHandler({
+  protocol: 'myapp',
+  fallbackUrl: 'https://myapp.com/download',
+  timeout: 2500,
+  onSuccess: () => console.log('App launched'),
+  onFail: ({ reason }) => console.log('Failed:', reason),
+})
+
+// 唤起应用打开特定页面
+handler.open('page/profile', { userId: '123' })
+```

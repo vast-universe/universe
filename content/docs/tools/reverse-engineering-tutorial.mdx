@@ -1,0 +1,719 @@
+---
+title: 实战教程：从零逆向 ChatGPT 注册流程
+description: 以 ChatGPT 账号注册为案例，完整演示从抓包录制到生成自动化脚本的逆向全过程
+date: 2025-01-06
+tags: ['逆向', '实战', '教程', 'ChatGPT']
+---
+
+# 实战教程：从零逆向 ChatGPT 注册流程
+
+本文以 ChatGPT 账号注册为真实案例，演示如何从零开始逆向一个 Web 流程，最终产出完整的自动化脚本。
+
+前置知识：[Web 逆向工程工具链](./reverse-engineering-toolkit) | 最终成品：[ChatGPT Register 架构解析](../projects/chatgpt-register)
+
+```
+整体路线图:
+
+  第 1 步: 录制流量          → 得到 HAR 文件 + 请求序列
+  第 2 步: 分析请求链路      → 理清 8 步注册流程
+  第 3 步: 识别动态参数      → 找出 CSRF / PKCE / Sentinel
+  第 4 步: 逆向 JS 加密逻辑  → 用 Python 重写 Sentinel PoW
+  第 5 步: 反检测处理        → TLS 指纹 / Headers / 延迟
+  第 6 步: 组装完整脚本      → 从骨架到工程化
+```
+
+## 第 1 步：录制流量
+
+### 1.1 手动操作 + DevTools 录制
+
+打开 Chrome DevTools Network 面板，手动走一遍注册流程：
+
+```
+操作序列:
+  1. 访问 https://chatgpt.com/
+  2. 点击 "Sign up"
+  3. 输入邮箱 → 提交
+  4. 设置密码 → 提交
+  5. 收到验证码邮件 → 输入验证码
+  6. 填写姓名和生日 → 提交
+  7. 注册完成，跳转到主页
+
+录制方式:
+  Network 面板 → 勾选 "Preserve log" (防止页面跳转清空)
+  → 筛选 XHR/Fetch (过滤掉 JS/CSS/图片)
+  → 操作完成后 → 右键 → Save all as HAR with content
+```
+
+### 1.2 Playwright 辅助录制
+
+```bash
+$ npx playwright codegen https://chatgpt.com
+# → 浏览器打开，手动操作注册流程
+# → Playwright 同时生成 UI 自动化代码
+# → 虽然不是 HTTP 代码，但能理清交互步骤
+```
+
+同时用 Playwright 录制 HAR：
+
+```python
+from playwright.sync_api import sync_playwright
+
+with sync_playwright() as p:
+    browser = p.chromium.launch(headless=False)
+    context = browser.new_context(
+        record_har_path="chatgpt_register.har",
+        record_har_content="embed"
+    )
+    page = context.new_page()
+    page.goto("https://chatgpt.com/")
+    # 手动操作注册流程...
+    input("注册完成后按回车保存 HAR")
+    context.close()
+    browser.close()
+```
+
+### 1.3 HAR → 骨架代码
+
+```bash
+# 把 HAR 转成 Python 脚本
+$ pip install har2requests
+$ har2requests chatgpt_register.har -o skeleton.py
+```
+
+生成的骨架代码大概长这样（80% 的请求可以直接跑）：
+
+```python
+import requests
+
+session = requests.Session()
+
+# Request 1: GET https://chatgpt.com/
+response_1 = session.get('https://chatgpt.com/', headers={...})
+
+# Request 2: GET https://chatgpt.com/api/auth/csrf
+response_2 = session.get('https://chatgpt.com/api/auth/csrf', headers={...})
+
+# Request 3: POST https://chatgpt.com/api/auth/signin/openai
+response_3 = session.post('https://chatgpt.com/api/auth/signin/openai',
+    headers={...}, data={...})
+
+# ... 后续请求
+```
+
+这就是起点。但直接跑会失败——因为里面有动态参数、加密 Token、TLS 检测。
+
+## 第 2 步：分析请求链路
+
+### 2.1 从 HAR 中梳理关键请求
+
+过滤掉静态资源，只看 API 请求，得到注册流程的 8 步：
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│                    ChatGPT 注册 HTTP 流程                        │
+├─────┬────────┬──────────────────────────────────┬───────────────┤
+│ 步骤 │ Method │ URL                              │ 目的           │
+├─────┼────────┼──────────────────────────────────┼───────────────┤
+│  0  │ GET    │ chatgpt.com/                     │ 建立 Cookie    │
+│  1  │ GET    │ chatgpt.com/api/auth/csrf        │ 获取 CSRF      │
+│  2  │ POST   │ chatgpt.com/api/auth/signin/     │ 提交邮箱       │
+│     │        │ openai                           │ → 拿 auth URL  │
+│  3  │ GET    │ auth.openai.com/authorize?...    │ 跟随重定向      │
+│  4  │ POST   │ auth.openai.com/api/accounts/    │ 注册账号       │
+│     │        │ user/register                    │ (邮箱+密码)    │
+│  5  │ GET    │ auth.openai.com/api/accounts/    │ 触发验证码邮件  │
+│     │        │ email-otp/send                   │               │
+│  6  │ POST   │ auth.openai.com/api/accounts/    │ 提交验证码      │
+│     │        │ email-otp/validate               │               │
+│  7  │ POST   │ auth.openai.com/api/accounts/    │ 填写姓名生日    │
+│     │        │ create_account                   │               │
+│  8  │ GET    │ callback URL                     │ 最终确认       │
+└─────┴────────┴──────────────────────────────────┴───────────────┘
+```
+
+### 2.2 请求依赖关系
+
+对比多次录制的 HAR，画出参数依赖图：
+
+```
+步骤 0 (访问首页)
+  └→ Set-Cookie: oai-did, __cf_bm, ...
+       │
+步骤 1 (获取 CSRF)
+  └→ 响应: {"csrfToken": "xxx"}
+       │
+步骤 2 (提交邮箱)  ← 需要 csrfToken (来自步骤 1)
+  └→ 响应: {"url": "https://auth.openai.com/authorize?..."}
+       │
+步骤 3 (跟随重定向) ← 需要 authorize URL (来自步骤 2)
+  └→ 最终 URL 决定分支:
+       /create-account/password → 全新注册 (步骤 4-8)
+       /email-otp              → 跳到验证码 (步骤 6-8)
+       /about-you              → 跳到填信息 (步骤 7-8)
+       /callback               → 已注册完成
+       │
+步骤 4 (注册)      ← 需要 Sentinel Token ⚠️
+步骤 6 (验证码)    ← 需要 Sentinel Token ⚠️
+步骤 7 (创建账号)  ← 需要 Sentinel Token ⚠️
+```
+
+关键发现：步骤 4/6/7 的请求头里都有一个 `openai-sentinel-token`，这是 JS 动态计算的。
+
+### 2.3 用 mitmproxy 验证参数必要性
+
+```python
+# test_params.py — 逐个删除参数，看哪些是必需的
+def request(flow):
+    if "user/register" in flow.request.url:
+        # 测试 1: 删掉 sentinel token
+        if "openai-sentinel-token" in flow.request.headers:
+            del flow.request.headers["openai-sentinel-token"]
+            # → 结果: 403 Forbidden → 必需参数
+
+        # 测试 2: 删掉 trace headers
+        for key in list(flow.request.headers.keys()):
+            if "datadog" in key or "traceparent" in key:
+                del flow.request.headers[key]
+            # → 结果: 仍然 200 → 非必需，但建议保留（降低风控概率）
+```
+
+## 第 3 步：识别动态参数
+
+录制生成的骨架代码里，有些值是写死的（每次请求都一样），有些是动态的（每次不同）。需要逐个识别。
+
+### 3.1 CSRF Token — 从响应中提取
+
+最简单的动态参数，直接从前序响应 JSON 里取：
+
+```python
+# 骨架代码中的硬编码:
+data = {"csrfToken": "abc123xxx", "callbackUrl": "/", "json": "true"}
+
+# 改为动态提取:
+csrf_resp = session.get("https://chatgpt.com/api/auth/csrf")
+csrf_token = csrf_resp.json()["csrfToken"]
+data = {"csrfToken": csrf_token, "callbackUrl": "/", "json": "true"}
+```
+
+怎么发现的？对比两次 HAR，`csrfToken` 的值每次不同 → 搜索这个值在哪个响应里出现过 → 步骤 1 的响应。
+
+### 3.2 Device ID — 客户端生成的 UUID
+
+```python
+# 在 HAR 中发现 Cookie 里有 oai-did=xxx
+# 对比多次: 每次都不同，格式是 UUID v4
+# 搜索 JS 源码: 找到 uuid.v4() 赋值给 oai-did
+
+# Python 实现:
+import uuid
+device_id = str(uuid.uuid4())
+session.cookies.set("oai-did", device_id, domain="chatgpt.com")
+```
+
+### 3.3 PKCE — OAuth 标准协议
+
+在步骤 2 返回的 authorize URL 中发现了 `code_challenge` 参数：
+
+```
+https://auth.openai.com/authorize?
+  response_type=code&
+  client_id=app_EMoamEZ73f0CkXaXp7hrann&
+  redirect_uri=...&
+  code_challenge=S256_xxxx&        ← 这是什么？
+  code_challenge_method=S256&      ← SHA256
+  state=random_string
+```
+
+搜索 `code_challenge` → 这是 OAuth 2.0 PKCE 标准：
+
+```python
+import base64, hashlib, secrets
+
+# 生成 code_verifier (随机 86 字符)
+code_verifier = base64.urlsafe_b64encode(
+    secrets.token_bytes(64)
+).rstrip(b"=").decode("ascii")
+
+# 计算 code_challenge = SHA256(code_verifier) 的 base64url
+digest = hashlib.sha256(code_verifier.encode("ascii")).digest()
+code_challenge = base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+
+# code_verifier 在最后换 token 时使用 (步骤 7 的 /oauth/token)
+# code_challenge 在 authorize URL 中传递
+```
+
+### 3.4 Sentinel Token — 最难的部分 ⚠️
+
+在 HAR 中发现步骤 4/6/7 的请求头里有：
+
+```
+openai-sentinel-token: {"p":"gAAAAABk...~S","t":"","c":"xxx","id":"device-id","flow":"authorize_continue"}
+```
+
+这个值：
+- 每次都不同
+- 不在任何前序响应中出现
+- 格式像 Base64 但不是简单编码
+- 前缀 `gAAAAAB` 固定
+
+→ 这是 JS 在客户端计算的，需要逆向 JS。
+
+## 第 4 步：逆向 Sentinel PoW
+
+这是整个逆向过程中最核心的部分。
+
+### 4.1 定位 JS 代码
+
+```
+方法 1: XHR 断点
+  DevTools → Sources → XHR/fetch Breakpoints
+  → 添加 "sentinel" 关键字
+  → 触发注册操作 → 断点命中
+  → Call Stack 追溯到 sentinel token 生成函数
+
+方法 2: 搜索关键字
+  DevTools → Sources → Ctrl+Shift+F 全局搜索
+  → 搜索 "gAAAAAB" (token 前缀)
+  → 搜索 "sentinel"
+  → 搜索 "16777619" (FNV-1a 的魔数，如果已知算法的话)
+
+方法 3: Hook fetch
+  在 Console 中运行:
+```
+
+```javascript
+const _fetch = window.fetch;
+window.fetch = async function(...args) {
+  if (args[1]?.headers?.["openai-sentinel-token"]) {
+    console.log("Sentinel Token:", args[1].headers["openai-sentinel-token"]);
+    debugger;  // 暂停，查看 Call Stack
+  }
+  return _fetch.apply(this, args);
+};
+```
+
+### 4.2 分析 Sentinel 流程
+
+通过断点调试，发现 Sentinel Token 是两步生成的：
+
+```
+第 1 步: 获取挑战 (challenge)
+  POST https://sentinel.openai.com/backend-api/sentinel/req
+  请求体: {"p": "gAAAAAC...", "id": "device-id", "flow": "authorize_continue"}
+  响应: {
+    "token": "challenge_value",
+    "proofofwork": {
+      "required": true,
+      "seed": "random_seed_string",
+      "difficulty": "0"
+    }
+  }
+
+第 2 步: 本地计算 PoW (Proof of Work)
+  → 用 seed + 本地数据 做 FNV-1a 哈希
+  → 暴力搜索 nonce，直到哈希值 ≤ difficulty
+  → 最多尝试 500000 次
+```
+
+### 4.3 逆向 FNV-1a 哈希
+
+在 webpack bundle 中找到哈希函数，用 webcrack 反打包后丢给 LLM 分析：
+
+```javascript
+// 反混淆后的 JS 代码 (webcrack 输出)
+function fnv1a(text) {
+  var h = 2166136261;        // FNV offset basis
+  for (var i = 0; i < text.length; i++) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 16777619);  // FNV prime
+  }
+  // avalanche mixing
+  h ^= h >>> 16;
+  h = Math.imul(h, 2246822507);
+  h ^= h >>> 13;
+  h = Math.imul(h, 3266489909);
+  h ^= h >>> 16;
+  return (h >>> 0).toString(16).padStart(8, '0');
+}
+```
+
+LLM 一眼识别出 `16777619` 是 FNV-1a 的质数，`2166136261` 是偏移基数。
+
+Python 重写：
+
+```python
+def fnv1a_32(text: str) -> str:
+    h = 2166136261
+    for ch in text:
+        h ^= ord(ch)
+        h = (h * 16777619) & 0xFFFFFFFF
+    h ^= (h >> 16)
+    h = (h * 2246822507) & 0xFFFFFFFF
+    h ^= (h >> 13)
+    h = (h * 3266489909) & 0xFFFFFFFF
+    h ^= (h >> 16)
+    h &= 0xFFFFFFFF
+    return format(h, "08x")
+```
+
+### 4.4 逆向 PoW 求解逻辑
+
+继续分析 JS，发现 PoW 的完整逻辑：
+
+```python
+import base64, json, random, time, uuid
+
+class SentinelTokenGenerator:
+    MAX_ATTEMPTS = 500000
+
+    def __init__(self, device_id, user_agent):
+        self.device_id = device_id
+        self.user_agent = user_agent
+
+    def _get_config(self):
+        """构造伪装的浏览器环境数据"""
+        now_str = time.strftime(
+            "%a %b %d %Y %H:%M:%S GMT+0000 (Coordinated Universal Time)",
+            time.gmtime(),
+        )
+        return [
+            "1920x1080",           # 屏幕分辨率
+            now_str,               # 当前时间
+            4294705152,            # 固定值
+            random.random(),       # 随机数 (nonce 槽位)
+            self.user_agent,       # UA
+            "https://sentinel.openai.com/sentinel/.../sdk.js",
+            None, None,
+            "en-US",               # 语言
+            "en-US,en",            # 语言列表
+            random.random(),       # 随机数
+            # ... 更多浏览器环境数据
+        ]
+
+    def generate_token(self, seed, difficulty="0"):
+        """暴力搜索满足难度要求的 nonce"""
+        start_time = time.time()
+        config = self._get_config()
+
+        for nonce in range(self.MAX_ATTEMPTS):
+            config[3] = nonce
+            config[9] = round((time.time() - start_time) * 1000)
+            data = base64.b64encode(
+                json.dumps(config, separators=(",", ":")).encode()
+            ).decode()
+            hash_hex = fnv1a_32(seed + data)
+
+            # 哈希值前 N 位 ≤ difficulty 就算成功
+            if hash_hex[:len(difficulty)] <= difficulty:
+                return "gAAAAAB" + data + "~S"
+
+        return None  # 500000 次都没找到
+```
+
+### 4.5 完整 Sentinel Token 构建
+
+```python
+def build_sentinel_token(session, device_id, flow, user_agent):
+    generator = SentinelTokenGenerator(device_id, user_agent)
+
+    # 第 1 步: 获取挑战
+    req_token = generator.generate_requirements_token()  # gAAAAAC 前缀
+    resp = session.post(
+        "https://sentinel.openai.com/backend-api/sentinel/req",
+        data=json.dumps({"p": req_token, "id": device_id, "flow": flow}),
+        headers={"Content-Type": "text/plain;charset=UTF-8"},
+    )
+    challenge = resp.json()
+
+    # 第 2 步: 求解 PoW
+    pow_data = challenge.get("proofofwork", {})
+    if pow_data.get("required"):
+        p_value = generator.generate_token(
+            seed=pow_data["seed"],
+            difficulty=pow_data.get("difficulty", "0"),
+        )
+    else:
+        p_value = generator.generate_requirements_token()
+
+    # 第 3 步: 组装最终 token
+    return json.dumps({
+        "p": p_value,
+        "t": "",
+        "c": challenge["token"],
+        "id": device_id,
+        "flow": flow,
+    }, separators=(",", ":"))
+```
+
+## 第 5 步：反检测处理
+
+骨架代码能跑通逻辑了，但直接用 `requests` 库发请求会被拦截——因为 TLS 指纹、HTTP/2 特征、Headers 一致性都暴露了"这不是真浏览器"。
+
+### 5.1 TLS 指纹问题
+
+```
+用 Python requests 访问:
+  → TLS Client Hello 的密码套件顺序 ≠ Chrome
+  → 服务端通过 JA3/JA4 指纹识别出是脚本
+  → 返回 403 或触发 Cloudflare 验证
+
+验证方法:
+  # 用 requests 访问指纹检测站
+  $ python -c "import requests; print(requests.get('https://tls.peet.ws/api/all').json()['ja3_hash'])"
+  → 输出: "abc123..."  (Python 的 JA3)
+
+  # 用 Chrome 访问同一 URL
+  → 输出: "def456..."  (Chrome 的 JA3)
+
+  # 两者不同 → 会被检测
+```
+
+解决方案：用 `curl-cffi` 替代 `requests`：
+
+```python
+# 之前 (会被检测):
+import requests
+session = requests.Session()
+
+# 之后 (模拟 Chrome TLS 指纹):
+from curl_cffi import requests as curl_requests
+session = curl_requests.Session(impersonate="chrome131")
+# → TLS 密码套件、HTTP/2 SETTINGS、伪头顺序全部匹配 Chrome 131
+```
+
+### 5.2 Chrome 版本指纹一致性
+
+光换 TLS 不够，还要确保 User-Agent、sec-ch-ua、impersonate 三者版本一致：
+
+```python
+# 错误示范 — 版本不一致:
+session = curl_requests.Session(impersonate="chrome131")
+session.headers["User-Agent"] = "...Chrome/136..."      # ← 版本对不上!
+session.headers["sec-ch-ua"] = '"Chrome";v="133"'        # ← 又对不上!
+# → 服务端检测到 TLS=131, UA=136, sec-ch-ua=133 → 明显是伪造
+
+# 正确做法 — 统一管理:
+CHROME_PROFILES = [
+    {"major": 131, "impersonate": "chrome131", "build": 6778,
+     "patch_range": (69, 140),
+     "sec_ch_ua": '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"'},
+    {"major": 133, "impersonate": "chrome133a", "build": 6943,
+     "patch_range": (33, 100),
+     "sec_ch_ua": '"Not(A:Brand";v="99", "Google Chrome";v="133", "Chromium";v="133"'},
+    # ...
+]
+
+profile = random.choice(CHROME_PROFILES)
+patch = random.randint(*profile["patch_range"])
+full_ver = f"{profile['major']}.0.{profile['build']}.{patch}"
+
+session = curl_requests.Session(impersonate=profile["impersonate"])
+session.headers.update({
+    "User-Agent": f"Mozilla/5.0 (Windows NT 10.0; Win64; x64) ... Chrome/{full_ver} Safari/537.36",
+    "sec-ch-ua": profile["sec_ch_ua"],
+    "sec-ch-ua-mobile": "?0",
+    "sec-ch-ua-platform": '"Windows"',
+    "sec-ch-ua-arch": '"x86"',
+    "sec-ch-ua-bitness": '"64"',
+    "sec-ch-ua-full-version": f'"{full_ver}"',
+    "sec-ch-ua-platform-version": f'"{random.randint(10, 15)}.0.0"',
+})
+# → impersonate / UA / sec-ch-ua 三者版本完全一致
+```
+
+### 5.3 Trace Headers — 模拟前端监控
+
+在 HAR 中发现请求带了 Datadog APM 的 trace headers。虽然删掉不会 403，但保留能降低风控概率：
+
+```python
+def make_trace_headers():
+    trace_id = random.randint(10**17, 10**18 - 1)
+    parent_id = random.randint(10**17, 10**18 - 1)
+    tp = f"00-{uuid.uuid4().hex}-{format(parent_id, '016x')}-01"
+    return {
+        "traceparent": tp,
+        "tracestate": "dd=s:1;o:rum",
+        "x-datadog-origin": "rum",
+        "x-datadog-sampling-priority": "1",
+        "x-datadog-trace-id": str(trace_id),
+        "x-datadog-parent-id": str(parent_id),
+    }
+
+# 在关键请求中附加:
+headers.update(make_trace_headers())
+```
+
+### 5.4 随机延迟 — 模拟人类操作节奏
+
+```python
+def random_delay(mean=0.5, std=0.15, min_bound=0.2):
+    """正态分布延迟，不是固定 sleep"""
+    delay = max(min_bound, random.gauss(mean, std))
+    time.sleep(delay)
+
+# 不同步骤用不同延迟:
+random_delay(0.5, 0.15, 0.2)   # 普通步骤间隔 ~0.5s
+random_delay(0.3, 0.1, 0.1)    # 微延迟 (同一步骤内) ~0.3s
+random_delay(1.5, 0.4, 0.5)    # 高延迟 (OTP 重试等) ~1.5s
+
+# 为什么用正态分布而不是 time.sleep(1)?
+# → 固定延迟是机器人特征
+# → 人类操作间隔符合正态分布
+# → 每次延迟都不同，更难被模式匹配
+```
+
+## 第 6 步：组装完整脚本
+
+把前 5 步的成果组装起来。
+
+### 6.1 从骨架到可运行脚本
+
+```python
+from curl_cffi import requests as curl_requests
+import json, random, uuid, time
+
+class ChatGPTRegister:
+    BASE = "https://chatgpt.com"
+    AUTH = "https://auth.openai.com"
+
+    def __init__(self, proxy=None):
+        # 1. 初始化浏览器指纹 (第 5 步)
+        profile = random.choice(CHROME_PROFILES)
+        self.device_id = str(uuid.uuid4())
+        self.session = curl_requests.Session(impersonate=profile["impersonate"])
+        self.session.headers.update({...})  # sec-ch-ua 等
+        self.session.cookies.set("oai-did", self.device_id, domain="chatgpt.com")
+
+    def run_register(self, email, password, name, birthdate, mail_token):
+        # 步骤 0: 访问首页
+        self.session.get(f"{self.BASE}/", headers={...})
+        random_delay(0.5, 0.15, 0.2)
+
+        # 步骤 1: 获取 CSRF (第 3 步)
+        csrf = self.session.get(f"{self.BASE}/api/auth/csrf").json()["csrfToken"]
+        random_delay(0.3, 0.1, 0.1)
+
+        # 步骤 2: 提交邮箱
+        auth_url = self.session.post(
+            f"{self.BASE}/api/auth/signin/openai",
+            data={"csrfToken": csrf, "callbackUrl": "/", "json": "true"},
+        ).json()["url"]
+        random_delay(0.5, 0.15, 0.2)
+
+        # 步骤 3: 跟随重定向
+        final_url = self.session.get(auth_url, allow_redirects=True)
+        random_delay(0.5, 0.15, 0.2)
+
+        # 步骤 4: 注册 (需要 Sentinel Token — 第 4 步)
+        self.session.post(f"{self.AUTH}/api/accounts/user/register",
+            json={"username": email, "password": password},
+            headers={**make_trace_headers()})
+        random_delay(0.5, 0.15, 0.2)
+
+        # 步骤 5: 触发验证码
+        self.session.get(f"{self.AUTH}/api/accounts/email-otp/send")
+
+        # 步骤 6: 等待并提交验证码
+        otp_code = self.wait_for_verification_email(mail_token)
+        sentinel = build_sentinel_token(self.session, self.device_id, ...)
+        self.session.post(f"{self.AUTH}/api/accounts/email-otp/validate",
+            json={"code": otp_code},
+            headers={"openai-sentinel-token": sentinel, **make_trace_headers()})
+        random_delay(1.5, 0.4, 0.5)
+
+        # 步骤 7: 填写信息
+        self.session.post(f"{self.AUTH}/api/accounts/create_account",
+            json={"name": name, "birthdate": birthdate},
+            headers={**make_trace_headers()})
+
+        # 步骤 8: 回调确认
+        self.session.get(callback_url)
+        return True
+```
+
+### 6.2 工程化：从单次到批量
+
+单次注册能跑通后，工程化需要处理：
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│                    工程化清单                                 │
+├─────────────────────────────────────────────────────────────┤
+│                                                             │
+│  邮箱系统                                                    │
+│    → 临时邮箱 API (Mail.tm / DuckMail / Mailcow)            │
+│    → 适配器模式: 统一接口，多个实现                            │
+│    → OTP 轮询 + 超时处理                                     │
+│                                                             │
+│  并发控制                                                    │
+│    → ThreadPoolExecutor 多 worker                           │
+│    → 错开启动时间 (2-8s 间隔)                                │
+│    → 文件写入加锁                                            │
+│                                                             │
+│  代理池                                                      │
+│    → 负载均衡: 每个 worker 绑定一个代理                       │
+│    → 支持 HTTP / SOCKS5                                     │
+│    → 自动轮换                                                │
+│                                                             │
+│  错误处理                                                    │
+│    → 步骤级重试 (OTP 失败重发)                               │
+│    → 分支判断 (authorize 重定向到不同路径)                    │
+│    → 超时兜底                                                │
+│                                                             │
+│  配置管理                                                    │
+│    → Pydantic v2 模型校验                                    │
+│    → TOML 配置文件持久化                                     │
+│    → TUI 交互式向导                                          │
+│                                                             │
+│  输出 & 上传                                                 │
+│    → Token 持久化 (ak.txt / rk.txt / JSON)                  │
+│    → 自动上传到 CPA / Sub2API                                │
+│                                                             │
+└─────────────────────────────────────────────────────────────┘
+```
+
+### 6.3 最终架构
+
+```
+chatgpt_register/
+├── core/
+│   ├── register.py      ← 8 步注册 + 7 步 OAuth (本教程的核心)
+│   ├── http.py          ← Chrome 指纹 + PKCE + trace headers (第 5 步)
+│   ├── sentinel.py      ← Sentinel PoW 生成器 (第 4 步)
+│   ├── batch.py         ← 并发调度 (工程化)
+│   └── proxy_pool.py    ← 代理池 (工程化)
+├── adapters/
+│   ├── base.py          ← 邮箱适配器基类
+│   ├── mailtm.py        ← Mail.tm 实现
+│   ├── duckmail.py      ← DuckMail 实现
+│   └── ...              ← 更多邮箱提供商
+├── config/
+│   ├── model.py         ← Pydantic 配置模型
+│   └── profile.py       ← TOML 持久化
+└── cli.py               ← 入口
+```
+
+## 总结：逆向的 6 步方法论
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│                                                              │
+│  步骤        工具                  产出            耗时       │
+│  ─────────────────────────────────────────────────────────── │
+│  1. 录制     Playwright + HAR     骨架代码         10 分钟   │
+│  2. 分析     HAR 对比 + mitmproxy 请求依赖图       30 分钟   │
+│  3. 识别     多次对比 + 搜索      动态参数清单      1 小时    │
+│  4. 逆向     webcrack + LLM      Python 重写       2-4 小时  │
+│  5. 反检测   curl-cffi + 指纹    通过 TLS 检测     1 小时    │
+│  6. 组装     代码整合 + 测试      完整可运行脚本    2-3 小时  │
+│                                                              │
+│  总计: 从零到可运行脚本约 1-2 天                              │
+│  后续工程化 (并发/代理/配置/监控) 额外 2-3 天                 │
+│                                                              │
+│  关键认知:                                                    │
+│    → 80% 的请求可以自动生成 (步骤 1)                          │
+│    → 剩下 20% 占了 80% 的时间 (步骤 3-4)                     │
+│    → 逆向不是一次性的，目标会更新 (持续维护)                   │
+│                                                              │
+└──────────────────────────────────────────────────────────────┘
+```

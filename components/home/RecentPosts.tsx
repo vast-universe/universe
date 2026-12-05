@@ -1,12 +1,14 @@
 import Link from "next/link";
 
-const recentPosts = [
-  { slug: "react-hooks", title: "深入理解 React Hooks 的工作原理", date: "2024-12-20" },
-  { slug: "react-basics", title: "从零开始学习 React 核心概念", date: "2024-12-18" },
-  { slug: "welcome", title: "TypeScript 高级类型体操指南", date: "2024-12-15" },
-];
+interface Post {
+  slug: string;
+  title: string;
+  date: string;
+}
 
-export default function RecentPosts() {
+export default function RecentPosts({ posts }: { posts?: Post[] }) {
+  const displayPosts = posts || [];
+
   return (
     <div className="mx-auto max-w-7xl px-6 py-24 lg:px-8">
       <div className="mx-auto max-w-2xl text-center">
@@ -15,7 +17,7 @@ export default function RecentPosts() {
       </div>
 
       <div className="mx-auto mt-16 max-w-3xl space-y-4">
-        {recentPosts.map((post) => (
+        {displayPosts.map((post) => (
           <Link
             key={post.slug}
             href={`/docs/${post.slug}`}

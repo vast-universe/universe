@@ -1,0 +1,228 @@
+---
+title: Git 常用命令
+description: Git 版本控制核心命令与工作流
+date: 2024-12-31
+tags: ['Git', '工具']
+---
+
+# Git 常用命令
+
+Git 是最流行的分布式版本控制系统。
+
+## 基础配置
+
+```bash
+# 设置用户信息
+git config --global user.name "Your Name"
+git config --global user.email "your@email.com"
+
+# 查看配置
+git config --list
+
+# 设置默认分支名
+git config --global init.defaultBranch main
+
+# 设置别名
+git config --global alias.co checkout
+git config --global alias.br branch
+git config --global alias.st status
+git config --global alias.lg "log --oneline --graph --all"
+```
+
+## 仓库操作
+
+```bash
+# 初始化仓库
+git init
+
+# 克隆仓库
+git clone https://github.com/user/repo.git
+git clone git@github.com:user/repo.git
+
+# 添加远程仓库
+git remote add origin https://github.com/user/repo.git
+
+# 查看远程仓库
+git remote -v
+```
+
+## 日常工作流
+
+```bash
+# 查看状态
+git status
+
+# 添加文件到暂存区
+git add file.txt
+git add .                    # 添加所有
+git add -p                   # 交互式添加
+
+# 提交
+git commit -m "feat: add new feature"
+git commit -am "fix: bug fix"  # 添加并提交已跟踪文件
+
+# 推送
+git push origin main
+git push -u origin main      # 设置上游分支
+
+# 拉取
+git pull                     # fetch + merge
+git pull --rebase            # fetch + rebase
+```
+
+## 分支管理
+
+```bash
+# 查看分支
+git branch                   # 本地分支
+git branch -r                # 远程分支
+git branch -a                # 所有分支
+
+# 创建分支
+git branch feature/login
+git checkout -b feature/login  # 创建并切换
+
+# 切换分支
+git checkout main
+git switch main              # Git 2.23+
+
+# 合并分支
+git merge feature/login
+git merge --no-ff feature/login  # 保留合并记录
+
+# 删除分支
+git branch -d feature/login  # 已合并的分支
+git branch -D feature/login  # 强制删除
+git push origin --delete feature/login  # 删除远程分支
+
+# 重命名分支
+git branch -m old-name new-name
+```
+
+## 撤销操作
+
+```bash
+# 撤销工作区修改
+git checkout -- file.txt
+git restore file.txt         # Git 2.23+
+
+# 撤销暂存
+git reset HEAD file.txt
+git restore --staged file.txt
+
+# 撤销提交（保留修改）
+git reset --soft HEAD~1
+
+# 撤销提交（丢弃修改）
+git reset --hard HEAD~1
+
+# 创建新提交来撤销
+git revert HEAD
+git revert abc123
+```
+
+## 查看历史
+
+```bash
+# 查看提交历史
+git log
+git log --oneline
+git log --oneline --graph --all
+git log -p                   # 显示差异
+git log --stat               # 显示统计
+
+# 查看某个文件的历史
+git log -- file.txt
+git log -p -- file.txt
+
+# 查看差异
+git diff                     # 工作区 vs 暂存区
+git diff --staged            # 暂存区 vs 最新提交
+git diff HEAD~1              # 与上一个提交比较
+git diff branch1..branch2    # 两个分支比较
+
+# 查看某次提交
+git show abc123
+```
+
+## Stash 暂存
+
+```bash
+# 暂存当前修改
+git stash
+git stash save "work in progress"
+
+# 查看暂存列表
+git stash list
+
+# 恢复暂存
+git stash pop                # 恢复并删除
+git stash apply              # 恢复但保留
+git stash apply stash@{1}    # 恢复指定暂存
+
+# 删除暂存
+git stash drop stash@{0}
+git stash clear              # 清空所有
+```
+
+## Rebase 变基
+
+```bash
+# 变基到 main
+git checkout feature
+git rebase main
+
+# 交互式变基（修改历史）
+git rebase -i HEAD~3
+
+# 变基时的操作
+# pick   - 保留提交
+# reword - 修改提交信息
+# squash - 合并到上一个提交
+# drop   - 删除提交
+
+# 解决冲突后继续
+git rebase --continue
+
+# 放弃变基
+git rebase --abort
+```
+
+## 标签
+
+```bash
+# 创建标签
+git tag v1.0.0
+git tag -a v1.0.0 -m "Release version 1.0.0"
+
+# 查看标签
+git tag
+git show v1.0.0
+
+# 推送标签
+git push origin v1.0.0
+git push origin --tags       # 推送所有标签
+
+# 删除标签
+git tag -d v1.0.0
+git push origin --delete v1.0.0
+```
+
+## 提交规范
+
+```
+<type>(<scope>): <subject>
+
+<body>
+
+<footer>
+```
+
+常用 type：
+- `feat`: 新功能
+- `fix`: 修复 bug
+- `docs`: 文档更新
+- `style`: 代码格式
+- `refactor`: 重构
+- `test`: 测试
+- `chore`: 构建/工具

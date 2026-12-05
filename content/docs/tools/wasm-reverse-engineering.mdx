@@ -1,0 +1,614 @@
+---
+title: WebAssembly 逆向
+description: WASM 模块的反编译、调试与逆向分析实践
+date: 2025-01-07
+tags: ['WebAssembly', 'WASM', '逆向', '反编译']
+---
+
+# WebAssembly 逆向
+
+越来越多的网站把关键逻辑（加密签名、指纹生成、反爬校验）编译成 WebAssembly，增加逆向难度。本文覆盖 WASM 的逆向工具链和分析方法。
+
+## 为什么用 WASM 做反爬
+
+```
+传统 JS 混淆:
+  → 再怎么混淆，本质还是 JS
+  → AST 还原、动态调试都能破
+  → 工具成熟 (webcrack, de4js, Chrome DevTools)
+
+WASM 的优势:
+  → 编译后是二进制字节码，不是文本
+  → 没有变量名、函数名 (除非保留 debug info)
+  → 控制流更难分析 (没有 AST 可还原)
+  → 不能直接在 DevTools 中修改执行
+  → 源语言可能是 C/C++/Rust/Go，逆向需要理解多种语言
+
+常见应用场景:
+  → Cloudflare Turnstile 的 PoW 计算
+  → 某些网站的请求签名生成
+  → Canvas/WebGL 指纹计算
+  → 加密算法实现 (AES/RSA/自定义)
+  → 设备指纹采集和编码
+```
+
+## 一、WASM 基础
+
+### 文件格式
+
+```
+WASM 二进制格式 (.wasm):
+  → 魔数: 0x00 0x61 0x73 0x6D (\0asm)
+  → 版本: 0x01 0x00 0x00 0x00 (version 1)
+  → 后续是各个 Section
+
+Section 类型:
+  ┌────────┬──────────────────────────────┐
+  │ ID     │ 内容                          │
+  ├────────┼──────────────────────────────┤
+  │ 1      │ Type: 函数签名定义             │
+  │ 2      │ Import: 从 JS 导入的函数       │
+  │ 3      │ Function: 函数索引             │
+  │ 5      │ Memory: 线性内存定义           │
+  │ 7      │ Export: 导出给 JS 的函数       │
+  │ 10     │ Code: 函数体字节码             │
+  │ 11     │ Data: 初始化数据段             │
+  └────────┴──────────────────────────────┘
+
+WAT 文本格式 (.wat):
+  → WASM 的可读文本表示
+  → S-expression 语法
+  → 可以和 .wasm 互相转换
+```
+
+### WAT 示例
+
+```wat
+;; 一个简单的加法函数
+(module
+  (func $add (param $a i32) (param $b i32) (result i32)
+    local.get $a
+    local.get $b
+    i32.add
+  )
+  (export "add" (func $add))
+)
+
+;; WASM 是栈式虚拟机:
+;;   local.get $a  → 栈: [a]
+;;   local.get $b  → 栈: [a, b]
+;;   i32.add       → 栈: [a+b]
+;;   隐式返回栈顶值
+```
+
+## 二、逆向工具链
+
+### 1. wasm2wat — 字节码转文本
+
+```bash
+# WABT (WebAssembly Binary Toolkit)
+# 官方工具集，最基础
+
+# 安装
+$ brew install wabt          # macOS
+$ apt install wabt           # Ubuntu
+
+# 反汇编: .wasm → .wat
+$ wasm2wat target.wasm -o target.wat
+
+# 汇编: .wat → .wasm (修改后重新编译)
+$ wat2wasm modified.wat -o modified.wasm
+
+# 查看模块信息
+$ wasm-objdump -x target.wasm
+# → 显示所有 Section、导入导出、函数签名
+```
+
+### 2. wasm-decompile — 伪代码反编译
+
+```bash
+# WABT 自带的反编译器，输出类 C 伪代码
+$ wasm-decompile target.wasm -o target.dcmp
+
+# 输出示例:
+# function generate_sign(a:int, b:int):int {
+#   var c:int = g_a - 16;
+#   c[12]:int = a;
+#   c[8]:int = b;
+#   var d:int = hmac_sha256(c[12]:int, c[8]:int);
+#   g_a = c + 16;
+#   return d;
+# }
+#
+# 比 WAT 可读性好很多，但变量名是自动生成的
+```
+
+### 3. Ghidra — 专业逆向工具
+
+```
+Ghidra (NSA 开源):
+  → 支持 WASM 反编译 (需要插件)
+  → 生成高质量伪 C 代码
+  → 支持交叉引用、数据流分析
+  → 免费
+
+安装 WASM 插件:
+  1. 下载 ghidra-wasm-plugin
+     → github.com/nneonneo/ghidra-wasm-plugin
+  2. 放入 Ghidra/Extensions/ 目录
+  3. 重启 Ghidra → File → Install Extensions → 启用
+
+使用流程:
+  1. File → Import File → 选择 .wasm
+  2. 自动分析 (Auto Analyze)
+  3. 在 Decompile 窗口查看伪代码
+  4. 重命名函数/变量，逐步理解逻辑
+```
+
+### 4. IDA Pro
+
+```
+IDA Pro 7.6+:
+  → 原生支持 WASM
+  → 反编译质量最高
+  → 商业软件，价格昂贵
+
+IDA Free:
+  → 免费版不支持 WASM 反编译
+  → 只能看反汇编
+```
+
+### 5. Chrome DevTools
+
+```
+浏览器内调试 WASM:
+
+1. Sources 面板
+   → 找到 .wasm 文件
+   → 自动显示 WAT 格式
+   → 可以设置断点
+
+2. 断点调试
+   → 在 WAT 指令上设断点
+   → 查看栈和局部变量
+   → 单步执行
+
+3. Memory Inspector
+   → 查看 WASM 线性内存
+   → 观察内存读写
+
+4. 限制
+   → WAT 可读性差
+   → 没有反编译视图
+   → 适合配合其他工具使用
+```
+
+## 三、实战: 定位和提取 WASM
+
+### 从网页中提取 WASM 模块
+
+```python
+# 方法 1: 直接下载 .wasm 文件
+# 在 DevTools Network 面板过滤 "wasm"
+# 找到 .wasm 请求 → 右键 → Copy URL → 下载
+
+# 方法 2: 用 mitmproxy 自动捕获
+# capture_wasm.py
+from mitmproxy import http
+
+class WASMCapture:
+    def response(self, flow: http.HTTPFlow):
+        content_type = flow.response.headers.get("content-type", "")
+        url = flow.request.url
+
+        if "wasm" in content_type or url.endswith(".wasm"):
+            filename = url.split("/")[-1].split("?")[0]
+            if not filename.endswith(".wasm"):
+                filename += ".wasm"
+            with open(f"captured_{filename}", "wb") as f:
+                f.write(flow.response.content)
+            print(f"[+] 捕获 WASM: {filename} ({len(flow.response.content)} bytes)")
+
+addons = [WASMCapture()]
+# $ mitmdump -s capture_wasm.py
+```
+
+```python
+# 方法 3: Playwright 拦截
+from playwright.sync_api import sync_playwright
+
+def capture_wasm_from_page(url):
+    wasm_files = []
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page()
+
+        def handle_response(response):
+            if "wasm" in response.headers.get("content-type", ""):
+                body = response.body()
+                name = response.url.split("/")[-1].split("?")[0]
+                with open(f"captured_{name}", "wb") as f:
+                    f.write(body)
+                wasm_files.append(name)
+                print(f"[+] {name}: {len(body)} bytes")
+
+        page.on("response", handle_response)
+        page.goto(url)
+        page.wait_for_timeout(5000)
+        browser.close()
+
+    return wasm_files
+```
+
+### 找到 JS ↔ WASM 交互点
+
+```javascript
+// 在 DevTools Console 中 Hook WebAssembly 实例化
+
+// 拦截 WebAssembly.instantiate
+const origInstantiate = WebAssembly.instantiate;
+WebAssembly.instantiate = function(bufferSource, importObject) {
+    console.log('[WASM] instantiate called');
+    console.log('[WASM] imports:', Object.keys(importObject || {}));
+
+    return origInstantiate.call(this, bufferSource, importObject)
+        .then(result => {
+            const exports = result.instance
+                ? result.instance.exports
+                : result.exports;
+            console.log('[WASM] exports:', Object.keys(exports));
+
+            // Hook 每个导出函数
+            for (const [name, fn] of Object.entries(exports)) {
+                if (typeof fn === 'function') {
+                    const orig = fn;
+                    exports[name] = function(...args) {
+                        console.log(`[WASM] ${name}(${args.join(', ')})`);
+                        const ret = orig.apply(this, args);
+                        console.log(`[WASM] ${name} → ${ret}`);
+                        return ret;
+                    };
+                }
+            }
+            return result;
+        });
+};
+
+// 同样 Hook instantiateStreaming
+const origStreaming = WebAssembly.instantiateStreaming;
+WebAssembly.instantiateStreaming = function(source, importObject) {
+    console.log('[WASM] instantiateStreaming called');
+    return origStreaming.call(this, source, importObject)
+        .then(result => {
+            // 同上处理
+            return result;
+        });
+};
+```
+
+## 四、WASM 内存分析
+
+### 线性内存模型
+
+```
+WASM 使用线性内存 (Linear Memory):
+  → 一块连续的字节数组
+  → JS 和 WASM 共享访问
+  → 通过 WebAssembly.Memory 对象暴露
+  → 所有字符串、结构体都存在这里
+
+内存布局 (典型):
+  ┌──────────────────────────────────┐ 0x00000
+  │ Stack (栈，从高地址向低地址增长)    │
+  ├──────────────────────────────────┤
+  │ Heap (堆，动态分配)               │
+  ├──────────────────────────────────┤
+  │ Data Segment (初始化数据)         │
+  │ → 字符串常量、全局变量             │
+  ├──────────────────────────────────┤
+  │ 未使用                            │
+  └──────────────────────────────────┘
+
+关键: 函数参数如果是字符串/数组
+  → 实际传递的是内存中的偏移量 (指针)
+  → 需要从内存中读取实际数据
+```
+
+### 读取 WASM 内存
+
+```javascript
+// 在 DevTools 中读取 WASM 内存
+
+// 获取 Memory 对象 (通常是导出的)
+// const memory = wasmInstance.exports.memory;
+
+// Hook 方式获取
+let wasmMemory = null;
+const origInstantiate = WebAssembly.instantiate;
+WebAssembly.instantiate = function(buf, imports) {
+    return origInstantiate.call(this, buf, imports).then(result => {
+        const instance = result.instance || result;
+        wasmMemory = instance.exports.memory;
+        console.log('[WASM] Memory captured, size:', wasmMemory.buffer.byteLength);
+        return result;
+    });
+};
+
+// 读取内存中的字符串
+function readString(offset, length) {
+    const bytes = new Uint8Array(wasmMemory.buffer, offset, length);
+    return new TextDecoder().decode(bytes);
+}
+
+// 读取内存中的整数
+function readInt32(offset) {
+    const view = new DataView(wasmMemory.buffer);
+    return view.getInt32(offset, true); // little-endian
+}
+
+// 搜索内存中的字符串
+function searchMemory(searchStr) {
+    const bytes = new Uint8Array(wasmMemory.buffer);
+    const target = new TextEncoder().encode(searchStr);
+    const results = [];
+
+    for (let i = 0; i < bytes.length - target.length; i++) {
+        let found = true;
+        for (let j = 0; j < target.length; j++) {
+            if (bytes[i + j] !== target[j]) {
+                found = false;
+                break;
+            }
+        }
+        if (found) results.push(i);
+    }
+    return results; // 返回所有匹配的偏移量
+}
+
+// dump 内存区域
+function hexDump(offset, length) {
+    const bytes = new Uint8Array(wasmMemory.buffer, offset, length);
+    let output = '';
+    for (let i = 0; i < bytes.length; i += 16) {
+        const hex = Array.from(bytes.slice(i, i + 16))
+            .map(b => b.toString(16).padStart(2, '0'))
+            .join(' ');
+        const ascii = Array.from(bytes.slice(i, i + 16))
+            .map(b => b >= 32 && b < 127 ? String.fromCharCode(b) : '.')
+            .join('');
+        output += `${(offset + i).toString(16).padStart(8, '0')}  ${hex.padEnd(48)}  ${ascii}\n`;
+    }
+    console.log(output);
+}
+```
+
+### 监控内存写入
+
+```javascript
+// 用 Proxy 监控 WASM 内存写入 (性能开销大，调试用)
+
+function watchMemoryRegion(memory, start, end) {
+    const buffer = new Uint8Array(memory.buffer);
+    const snapshot = buffer.slice(start, end);
+
+    setInterval(() => {
+        const current = new Uint8Array(memory.buffer, start, end - start);
+        for (let i = 0; i < current.length; i++) {
+            if (current[i] !== snapshot[i]) {
+                console.log(
+                    `[Memory] 0x${(start + i).toString(16)}: ` +
+                    `${snapshot[i].toString(16)} → ${current[i].toString(16)}`
+                );
+                snapshot[i] = current[i];
+            }
+        }
+    }, 100);
+}
+```
+
+## 五、逆向分析流程
+
+### 典型分析步骤
+
+```
+1. 提取 WASM 文件
+   → Network 面板 / mitmproxy / Playwright
+
+2. 基础信息收集
+   $ wasm-objdump -x target.wasm
+   → 查看导入导出函数
+   → 导出函数名是逆向的入口
+
+3. 反编译
+   $ wasm-decompile target.wasm -o target.dcmp
+   → 快速浏览伪代码
+   → 或用 Ghidra 做深度分析
+
+4. 动态分析
+   → Hook 导出函数，观察输入输出
+   → 监控内存读写
+   → 对比不同输入的输出差异
+
+5. 识别算法
+   → 搜索常量 (如 SHA256 的 K 表、AES S-Box)
+   → 识别循环结构 (hash 的轮函数)
+   → 对比已知算法实现
+
+6. Python 重写
+   → 理解算法后用 Python 重写
+   → 对比 WASM 输出验证正确性
+```
+
+### 识别加密算法的常量特征
+
+```python
+# 通过搜索已知常量来识别 WASM 中使用的加密算法
+
+CRYPTO_SIGNATURES = {
+    "SHA-256": [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,  # 初始 hash 值
+        0x428a2f98, 0x71374491,  # K 表前两个值
+    ],
+    "MD5": [
+        0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476,  # 初始值
+        0xd76aa478, 0xe8c7b756,  # T 表前两个值
+    ],
+    "AES": [
+        0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5,  # S-Box 前 8 字节
+    ],
+    "CRC32": [
+        0xedb88320,  # CRC32 多项式 (反转)
+    ],
+    "FNV-1a": [
+        0x811c9dc5,  # FNV offset basis (32-bit)
+        0x01000193,  # FNV prime (32-bit)
+    ],
+}
+
+def scan_wasm_for_crypto(wasm_path):
+    """扫描 WASM 文件中的加密算法常量"""
+    with open(wasm_path, "rb") as f:
+        data = f.read()
+
+    found = []
+    for algo, constants in CRYPTO_SIGNATURES.items():
+        for const in constants:
+            # 搜索 little-endian 和 big-endian
+            le_bytes = const.to_bytes(4, "little")
+            be_bytes = const.to_bytes(4, "big")
+
+            if le_bytes in data or be_bytes in data:
+                found.append(algo)
+                break
+
+    return list(set(found))
+
+# 使用
+# algos = scan_wasm_for_crypto("target.wasm")
+# print(f"检测到的算法: {algos}")
+# → ['SHA-256', 'FNV-1a']
+```
+
+### 用 Frida Hook WASM (Node.js 环境)
+
+```javascript
+// 如果目标在 Node.js 中运行 WASM (如 SSR)
+// 可以用 Frida Hook
+
+// hook_wasm_node.js
+const { Module } = require('module');
+const origCompile = Module.prototype._compile;
+
+Module.prototype._compile = function(content, filename) {
+    if (content.includes('WebAssembly')) {
+        console.log(`[+] Found WASM usage in: ${filename}`);
+    }
+    return origCompile.call(this, content, filename);
+};
+```
+
+## 六、修改 WASM
+
+### 二进制补丁
+
+```bash
+# 场景: 绕过 WASM 中的校验逻辑
+
+# 1. 反汇编
+$ wasm2wat target.wasm -o target.wat
+
+# 2. 找到校验函数，修改返回值
+# 例如把校验函数改为始终返回 1 (true)
+# 原始:
+#   (func $verify (param i32) (result i32)
+#     ... 复杂校验逻辑 ...
+#   )
+# 修改为:
+#   (func $verify (param i32) (result i32)
+#     i32.const 1
+#   )
+
+# 3. 重新编译
+$ wat2wasm target.wat -o target_patched.wasm
+
+# 4. 替换
+# 用 mitmproxy 拦截 .wasm 请求，返回修改后的文件
+```
+
+```python
+# mitmproxy 替换 WASM 文件
+# replace_wasm.py
+
+from mitmproxy import http
+
+PATCHES = {
+    "target.wasm": "target_patched.wasm",
+}
+
+class WASMReplacer:
+    def response(self, flow: http.HTTPFlow):
+        url = flow.request.url
+        for original, patched in PATCHES.items():
+            if original in url:
+                with open(patched, "rb") as f:
+                    flow.response.content = f.read()
+                print(f"[+] 替换 WASM: {original} → {patched}")
+
+addons = [WASMReplacer()]
+# $ mitmdump -s replace_wasm.py
+```
+
+### 运行时修改
+
+```javascript
+// 在浏览器中运行时替换 WASM 函数
+
+// 拦截实例化，修改导出函数
+const origInstantiate = WebAssembly.instantiate;
+WebAssembly.instantiate = async function(buf, imports) {
+    const result = await origInstantiate.call(this, buf, imports);
+    const instance = result.instance || result;
+
+    // 替换校验函数
+    if (instance.exports.verify) {
+        instance.exports.verify = function() {
+            console.log('[WASM] verify() bypassed');
+            return 1;  // 始终返回 true
+        };
+    }
+
+    return result;
+};
+```
+
+## 七、工具链总结
+
+```
+┌──────────────────────────────────────────────────────────┐
+│              WASM 逆向工具链                               │
+├──────────────────────────────────────────────────────────┤
+│                                                          │
+│  提取: DevTools Network / mitmproxy / Playwright         │
+│  反汇编: wasm2wat (WABT)                                 │
+│  反编译: wasm-decompile / Ghidra / IDA Pro               │
+│  调试: Chrome DevTools / 内存 dump                       │
+│  修改: wat2wasm / mitmproxy 替换 / 运行时 Hook           │
+│  辅助: wasm-objdump (信息) / 常量扫描 (算法识别)          │
+│                                                          │
+│  典型流程:                                                │
+│    1. 提取 .wasm 文件                                    │
+│    2. wasm-objdump 查看导入导出                           │
+│    3. wasm-decompile 快速浏览伪代码                       │
+│    4. Hook 导出函数观察输入输出                            │
+│    5. 搜索常量识别加密算法                                │
+│    6. Ghidra 深度分析关键函数                             │
+│    7. Python 重写或二进制补丁绕过                         │
+│                                                          │
+│  难度评估:                                                │
+│    简单 WASM (无混淆，有函数名) → ★★☆☆☆                │
+│    中等 WASM (strip 后，标准算法) → ★★★☆☆              │
+│    复杂 WASM (混淆 + 自定义算法) → ★★★★★              │
+│                                                          │
+└──────────────────────────────────────────────────────────┘
+```

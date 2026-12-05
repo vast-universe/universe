@@ -1,0 +1,201 @@
+---
+title: Express 框架
+description: Express.js Web 框架入门与实践
+date: 2024-12-27
+tags: ['Node.js', '后端', 'Express']
+---
+
+# Express 框架
+
+Express 是最流行的 Node.js Web 框架。
+
+## 快速开始
+
+```bash
+npm init -y
+npm install express
+```
+
+```javascript
+import express from 'express'
+
+const app = express()
+
+app.get('/', (req, res) => {
+  res.send('Hello World')
+})
+
+app.listen(3000, () => {
+  console.log('Server running on port 3000')
+})
+```
+
+## 路由
+
+```javascript
+// GET 请求
+app.get('/users', (req, res) => {
+  res.json([{ id: 1, name: 'Alice' }])
+})
+
+// POST 请求
+app.post('/users', (req, res) => {
+  const user = req.body
+  res.status(201).json(user)
+})
+
+// 路由参数
+app.get('/users/:id', (req, res) => {
+  const { id } = req.params
+  res.json({ id, name: 'Alice' })
+})
+
+// 查询参数
+app.get('/search', (req, res) => {
+  const { q, page = 1 } = req.query
+  res.json({ query: q, page })
+})
+
+// 路由分组
+const router = express.Router()
+router.get('/', getUsers)
+router.post('/', createUser)
+router.get('/:id', getUser)
+router.put('/:id', updateUser)
+router.delete('/:id', deleteUser)
+
+app.use('/api/users', router)
+```
+
+## 中间件
+
+```javascript
+// 内置中间件
+app.use(express.json())  // 解析 JSON
+app.use(express.urlencoded({ extended: true }))  // 解析表单
+app.use(express.static('public'))  // 静态文件
+
+// 自定义中间件
+function logger(req, res, next) {
+  console.log(`${req.method} ${req.url}`)
+  next()
+}
+app.use(logger)
+
+// 错误处理中间件
+function errorHandler(err, req, res, next) {
+  console.error(err.stack)
+  res.status(500).json({ error: 'Something went wrong' })
+}
+app.use(errorHandler)
+
+// 路由级中间件
+function auth(req, res, next) {
+  const token = req.headers.authorization
+  if (!token) {
+    return res.status(401).json({ error: 'Unauthorized' })
+  }
+  // 验证 token...
+  next()
+}
+app.get('/protected', auth, (req, res) => {
+  res.json({ message: 'Secret data' })
+})
+```
+
+## 请求与响应
+
+```javascript
+app.post('/api/data', (req, res) => {
+  // 请求
+  console.log(req.body)        // 请求体
+  console.log(req.params)      // 路由参数
+  console.log(req.query)       // 查询参数
+  console.log(req.headers)     // 请求头
+  console.log(req.cookies)     // Cookies
+  console.log(req.ip)          // 客户端 IP
+  console.log(req.method)      // 请求方法
+  console.log(req.path)        // 请求路径
+
+  // 响应
+  res.status(200)              // 设置状态码
+  res.set('X-Custom', 'value') // 设置响应头
+  res.cookie('token', 'xxx')   // 设置 Cookie
+  res.json({ data: 'value' })  // 发送 JSON
+  res.send('text')             // 发送文本
+  res.redirect('/other')       // 重定向
+  res.download('file.pdf')     // 下载文件
+})
+```
+
+## 完整示例
+
+```javascript
+import express from 'express'
+import cors from 'cors'
+
+const app = express()
+
+// 中间件
+app.use(cors())
+app.use(express.json())
+
+// 模拟数据库
+let users = [
+  { id: 1, name: 'Alice', email: 'alice@example.com' },
+  { id: 2, name: 'Bob', email: 'bob@example.com' },
+]
+
+// 获取所有用户
+app.get('/api/users', (req, res) => {
+  res.json(users)
+})
+
+// 获取单个用户
+app.get('/api/users/:id', (req, res) => {
+  const user = users.find(u => u.id === parseInt(req.params.id))
+  if (!user) {
+    return res.status(404).json({ error: 'User not found' })
+  }
+  res.json(user)
+})
+
+// 创建用户
+app.post('/api/users', (req, res) => {
+  const { name, email } = req.body
+  if (!name || !email) {
+    return res.status(400).json({ error: 'Name and email required' })
+  }
+  const user = { id: users.length + 1, name, email }
+  users.push(user)
+  res.status(201).json(user)
+})
+
+// 更新用户
+app.put('/api/users/:id', (req, res) => {
+  const user = users.find(u => u.id === parseInt(req.params.id))
+  if (!user) {
+    return res.status(404).json({ error: 'User not found' })
+  }
+  Object.assign(user, req.body)
+  res.json(user)
+})
+
+// 删除用户
+app.delete('/api/users/:id', (req, res) => {
+  const index = users.findIndex(u => u.id === parseInt(req.params.id))
+  if (index === -1) {
+    return res.status(404).json({ error: 'User not found' })
+  }
+  users.splice(index, 1)
+  res.status(204).send()
+})
+
+// 错误处理
+app.use((err, req, res, next) => {
+  console.error(err)
+  res.status(500).json({ error: 'Internal server error' })
+})
+
+app.listen(3000)
+```

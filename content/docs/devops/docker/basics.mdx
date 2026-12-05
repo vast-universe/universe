@@ -1,0 +1,215 @@
+---
+title: Docker 基础
+description: Docker 容器化核心概念与常用命令
+date: 2024-12-29
+tags: ['Docker', 'DevOps']
+---
+
+# Docker 基础
+
+Docker 是一个容器化平台，让应用可以在任何环境中一致运行。
+
+## 核心概念
+
+- **镜像 (Image)**: 只读模板，包含运行应用所需的一切
+- **容器 (Container)**: 镜像的运行实例
+- **Dockerfile**: 构建镜像的脚本
+- **Registry**: 镜像仓库（如 Docker Hub）
+
+## 常用命令
+
+### 镜像操作
+
+```bash
+# 拉取镜像
+docker pull node:20-alpine
+
+# 查看本地镜像
+docker images
+
+# 删除镜像
+docker rmi node:20-alpine
+
+# 构建镜像
+docker build -t my-app:1.0 .
+
+# 推送镜像
+docker push username/my-app:1.0
+```
+
+### 容器操作
+
+```bash
+# 运行容器
+docker run -d -p 3000:3000 --name my-app my-app:1.0
+
+# 查看运行中的容器
+docker ps
+
+# 查看所有容器
+docker ps -a
+
+# 停止容器
+docker stop my-app
+
+# 启动已停止的容器
+docker start my-app
+
+# 删除容器
+docker rm my-app
+
+# 查看日志
+docker logs -f my-app
+
+# 进入容器
+docker exec -it my-app sh
+```
+
+## Dockerfile
+
+### Node.js 应用示例
+
+```dockerfile
+# 基础镜像
+FROM node:20-alpine
+
+# 设置工作目录
+WORKDIR /app
+
+# 复制依赖文件
+COPY package*.json ./
+
+# 安装依赖
+RUN npm ci --only=production
+
+# 复制源代码
+COPY . .
+
+# 构建应用
+RUN npm run build
+
+# 暴露端口
+EXPOSE 3000
+
+# 启动命令
+CMD ["node", "dist/index.js"]
+```
+
+### 多阶段构建
+
+```dockerfile
+# 构建阶段
+FROM node:20-alpine AS builder
+WORKDIR /app
+COPY package*.json ./
+RUN npm ci
+COPY . .
+RUN npm run build
+
+# 生产阶段
+FROM node:20-alpine AS runner
+WORKDIR /app
+ENV NODE_ENV=production
+
+COPY --from=builder /app/dist ./dist
+COPY --from=builder /app/node_modules ./node_modules
+COPY --from=builder /app/package.json ./
+
+EXPOSE 3000
+CMD ["node", "dist/index.js"]
+```
+
+## Docker Compose
+
+管理多容器应用。
+
+### docker-compose.yml
+
+```yaml
+version: '3.8'
+
+services:
+  app:
+    build: .
+    ports:
+      - "3000:3000"
+    environment:
+      - DATABASE_URL=postgres://postgres:password@db:5432/mydb
+    depends_on:
+      - db
+      - redis
+
+  db:
+    image: postgres:15-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: password
+      POSTGRES_DB: mydb
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+
+volumes:
+  postgres_data:
+```
+
+### Compose 命令
+
+```bash
+# 启动所有服务
+docker-compose up -d
+
+# 查看服务状态
+docker-compose ps
+
+# 查看日志
+docker-compose logs -f app
+
+# 停止所有服务
+docker-compose down
+
+# 停止并删除数据卷
+docker-compose down -v
+
+# 重新构建
+docker-compose build
+docker-compose up -d --build
+```
+
+## 最佳实践
+
+### .dockerignore
+
+```
+node_modules
+npm-debug.log
+.git
+.gitignore
+.env
+.env.*
+dist
+coverage
+.DS_Store
+```
+
+### 优化镜像大小
+
+1. 使用 Alpine 镜像
+2. 多阶段构建
+3. 合并 RUN 命令减少层数
+4. 只复制必要文件
+
+```dockerfile
+# 合并命令
+RUN apk add --no-cache python3 make g++ \
+    && npm ci \
+    && npm run build \
+    && npm prune --production \
+    && apk del python3 make g++
+```

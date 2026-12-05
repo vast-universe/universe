@@ -1,0 +1,396 @@
+---
+title: WAF 与反爬检测绕过
+description: Cloudflare / Akamai / PerimeterX 等 WAF 的检测原理与绕过策略
+date: 2025-01-09
+tags: ['WAF', '反爬', 'Cloudflare', '安全']
+---
+
+# WAF 与反爬检测绕过
+
+WAF（Web Application Firewall）是自动化请求的第一道关卡。本文解析主流 WAF 的检测维度和应对策略。
+
+## WAF 检测全景
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│                   WAF 检测层次模型                            │
+├─────────────────────────────────────────────────────────────┤
+│                                                             │
+│  L1: 网络层                                                  │
+│    → IP 信誉 (数据中心 vs 住宅)                               │
+│    → 请求频率 (Rate Limiting)                                │
+│    → 地理位置异常                                             │
+│                                                             │
+│  L2: TLS 层                                                  │
+│    → JA3/JA4 指纹 (密码套件顺序)                              │
+│    → HTTP/2 SETTINGS 帧                                     │
+│    → ALPN 协议列表                                           │
+│                                                             │
+│  L3: HTTP 层                                                 │
+│    → Header 顺序和完整性                                      │
+│    → sec-ch-ua 与 UA 一致性                                  │
+│    → Cookie 完整性 (__cf_bm 等)                              │
+│    → Referer 链合理性                                        │
+│                                                             │
+│  L4: JS 执行层                                               │
+│    → JS Challenge (必须执行 JS 才能拿到 Cookie)               │
+│    → 浏览器 API 探测 (navigator.webdriver)                   │
+│    → Canvas/WebGL 指纹                                      │
+│    → 行为分析 (鼠标/键盘/滚动)                                │
+│                                                             │
+│  L5: 业务层                                                  │
+│    → 账号行为异常 (注册速度、操作模式)                          │
+│    → 设备指纹关联 (同一指纹多账号)                             │
+│    → 验证码触发 (风控评分低时)                                 │
+│                                                             │
+└─────────────────────────────────────────────────────────────┘
+
+绕过难度: L1 < L2 < L3 < L4 < L5
+```
+
+## 一、Cloudflare
+
+### 检测机制
+
+```
+Cloudflare 的三道防线:
+
+1. Bot Fight Mode (免费版)
+   → IP 信誉检查
+   → TLS 指纹检查
+   → 基础 JS Challenge
+   → 返回 403 或 1020 错误
+
+2. Managed Challenge (Pro+)
+   → 综合评分决定是否弹验证
+   → Turnstile 无感验证
+   → 浏览器完整性检查
+
+3. WAF Rules (Business+)
+   → 自定义规则 (Header/IP/路径)
+   → Rate Limiting
+   → Bot Score API
+```
+
+### Cloudflare Cookie 链
+
+```
+访问 Cloudflare 保护的站点时，Cookie 生成链:
+
+第 1 步: 首次访问
+  → 返回 JS Challenge 页面 (HTTP 503)
+  → 页面执行 JS 计算
+  → 计算结果提交给 Cloudflare
+
+第 2 步: JS Challenge 通过
+  → Set-Cookie: __cf_bm=xxx (Bot Management)
+  → 有效期 30 分钟
+  → 每个请求都会携带
+
+第 3 步: 后续请求
+  → 带上 __cf_bm Cookie
+  → Cloudflare 验证 Cookie + TLS 指纹 + IP
+  → 三者一致 → 放行
+  → 不一致 → 重新 Challenge
+
+关键: __cf_bm 与 TLS 指纹绑定
+  → 用 requests 拿到的 Cookie 不能用 curl-cffi 发
+  → 必须全程用同一个 TLS 指纹
+```
+
+### 绕过策略
+
+```python
+from curl_cffi import requests as curl_requests
+import random
+
+# 策略 1: curl-cffi 模拟 TLS 指纹
+session = curl_requests.Session(impersonate="chrome131")
+
+# 策略 2: 先访问首页拿 Cookie，再访问 API
+resp = session.get("https://target.com/")  # 拿 __cf_bm
+resp = session.get("https://target.com/api/data")  # 带 Cookie 访问
+
+# 策略 3: 如果遇到 JS Challenge (503)
+if resp.status_code == 503 and "challenge" in resp.text:
+    # 纯 HTTP 无法通过 JS Challenge
+    # 需要切换到浏览器自动化
+    pass
+```
+
+```python
+# Cloudflare JS Challenge — 浏览器方案
+from playwright.sync_api import sync_playwright
+
+def bypass_cloudflare(url):
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=False)
+        context = browser.new_context()
+        page = context.new_page()
+        page.goto(url)
+
+        # 等待 Cloudflare Challenge 自动完成
+        # 通常 5-10 秒
+        page.wait_for_function("""
+            () => !document.title.includes('Just a moment')
+        """, timeout=30000)
+
+        # 提取 Cookie
+        cookies = context.cookies()
+        cf_cookies = {c["name"]: c["value"] for c in cookies
+                      if c["name"].startswith("__cf") or c["name"] == "cf_clearance"}
+
+        browser.close()
+        return cf_cookies
+
+# 拿到 Cookie 后用 curl-cffi 继续
+cookies = bypass_cloudflare("https://target.com")
+session = curl_requests.Session(impersonate="chrome131")
+for name, value in cookies.items():
+    session.cookies.set(name, value)
+# 后续请求带上这些 Cookie
+```
+
+### Cloudflare 常见错误码
+
+```
+403        → IP/TLS 被拦截
+1003       → 直接 IP 访问 (需要域名)
+1006/1007  → 被 WAF 规则拦截
+1010       → 被 Bot Fight Mode 拦截
+1012       → 需要 JS Challenge
+1015       → Rate Limited
+1020       → 被 Firewall Rules 拦截
+```
+
+## 二、Akamai Bot Manager
+
+```
+Akamai 的检测特点:
+  → _abck Cookie (核心反爬 Cookie)
+  → sensor_data (加密的浏览器指纹数据)
+  → 比 Cloudflare 更难绕过
+
+检测流程:
+  1. 首次访问 → 返回 _abck Cookie (初始值)
+  2. 加载 Akamai JS (通常是 /akam/xxx/xxx.js)
+  3. JS 收集浏览器指纹 → 生成 sensor_data
+  4. POST sensor_data → 更新 _abck Cookie
+  5. 后续请求带更新后的 _abck → 放行
+
+sensor_data 包含:
+  → 浏览器 UA、屏幕分辨率、时区
+  → Canvas/WebGL 指纹
+  → 鼠标移动轨迹
+  → 键盘输入模式
+  → 设备传感器数据
+  → 所有数据加密后拼接成一个长字符串
+```
+
+```
+绕过难度: ★★★★★
+
+方案:
+  1. 浏览器自动化 (Playwright + stealth)
+     → 让真实浏览器执行 Akamai JS
+     → 提取更新后的 _abck Cookie
+     → 用 Cookie 继续 HTTP 请求
+
+  2. 逆向 sensor_data 生成逻辑
+     → 极其复杂，Akamai JS 高度混淆
+     → 每次更新都会变
+     → 不推荐，维护成本太高
+
+  3. 打码平台
+     → CapSolver 等支持 Akamai
+     → 费用较高
+```
+
+## 三、PerimeterX (HUMAN)
+
+```
+PerimeterX (现更名为 HUMAN):
+  → _px3 Cookie (核心)
+  → /api/v2/collector 端点收集行为数据
+  → 实时行为分析
+
+检测维度:
+  → 浏览器环境完整性
+  → 鼠标/触摸行为模式
+  → 页面交互时序
+  → 设备指纹
+  → 机器学习行为模型
+
+绕过:
+  → 与 Akamai 类似，需要浏览器自动化
+  → 或使用专门的打码平台
+```
+
+## 四、通用绕过技巧
+
+### Header 顺序
+
+```python
+# 浏览器发送 Header 有固定顺序
+# WAF 会检查 Header 顺序是否符合真实浏览器
+
+# 错误: Python requests 的默认顺序
+headers = {
+    "Accept": "...",
+    "User-Agent": "...",      # requests 会把 UA 放在后面
+    "Accept-Language": "...",
+}
+
+# 正确: Chrome 的 Header 顺序
+from collections import OrderedDict
+
+headers = OrderedDict([
+    ("Host", "target.com"),
+    ("Connection", "keep-alive"),
+    ("sec-ch-ua", '"Chrome";v="131"'),
+    ("sec-ch-ua-mobile", "?0"),
+    ("sec-ch-ua-platform", '"Windows"'),
+    ("Upgrade-Insecure-Requests", "1"),
+    ("User-Agent", "Mozilla/5.0 ..."),
+    ("Accept", "text/html,..."),
+    ("Sec-Fetch-Site", "none"),
+    ("Sec-Fetch-Mode", "navigate"),
+    ("Sec-Fetch-User", "?1"),
+    ("Sec-Fetch-Dest", "document"),
+    ("Accept-Encoding", "gzip, deflate, br"),
+    ("Accept-Language", "en-US,en;q=0.9"),
+])
+
+# curl-cffi 会自动按 Chrome 顺序排列
+# 用 curl-cffi 就不需要手动管理顺序
+```
+
+### Sec-Fetch-* Headers
+
+```python
+# 浏览器自动添加的安全 Headers，WAF 会检查
+
+# 导航请求 (直接访问页面)
+{
+    "Sec-Fetch-Site": "none",      # 直接输入 URL
+    "Sec-Fetch-Mode": "navigate",
+    "Sec-Fetch-User": "?1",        # 用户触发
+    "Sec-Fetch-Dest": "document",
+}
+
+# 同站 AJAX 请求
+{
+    "Sec-Fetch-Site": "same-origin",
+    "Sec-Fetch-Mode": "cors",
+    "Sec-Fetch-Dest": "empty",
+}
+
+# 跨站请求 (从 A 站跳到 B 站)
+{
+    "Sec-Fetch-Site": "cross-site",
+    "Sec-Fetch-Mode": "navigate",
+    "Sec-Fetch-Dest": "document",
+}
+
+# 常见错误: API 请求用了 navigate 模式
+# → WAF 检测到不一致 → 拦截
+```
+
+### Cookie 生命周期管理
+
+```python
+# WAF Cookie 有时效性，需要定期刷新
+
+class WAFSession:
+    def __init__(self, impersonate="chrome131"):
+        self.session = curl_requests.Session(impersonate=impersonate)
+        self.last_refresh = 0
+        self.refresh_interval = 1500  # 25 分钟刷新一次
+
+    def request(self, method, url, **kwargs):
+        # __cf_bm 有效期 30 分钟，提前刷新
+        import time
+        if time.time() - self.last_refresh > self.refresh_interval:
+            self._refresh_cookies(url)
+
+        return self.session.request(method, url, **kwargs)
+
+    def _refresh_cookies(self, url):
+        from urllib.parse import urlparse
+        base = f"{urlparse(url).scheme}://{urlparse(url).netloc}"
+        self.session.get(base)  # 访问首页刷新 Cookie
+        import time
+        self.last_refresh = time.time()
+```
+
+### HTTP/2 指纹
+
+```
+除了 TLS 指纹，HTTP/2 也有指纹:
+
+SETTINGS 帧参数:
+  HEADER_TABLE_SIZE      → Chrome: 65536
+  ENABLE_PUSH            → Chrome: 0
+  MAX_CONCURRENT_STREAMS → Chrome: 1000
+  INITIAL_WINDOW_SIZE    → Chrome: 6291456
+  MAX_HEADER_LIST_SIZE   → Chrome: 262144
+
+WINDOW_UPDATE 帧:
+  → Chrome: 15663105
+
+伪头顺序:
+  Chrome: :method, :authority, :scheme, :path
+  Firefox: :method, :path, :authority, :scheme
+  → 顺序不同 → 指纹不同
+
+curl-cffi 的 impersonate 会自动匹配这些参数
+普通 requests/httpx 无法控制 HTTP/2 帧参数
+```
+
+## 五、检测自己是否被拦截
+
+```python
+# 快速检测脚本
+from curl_cffi import requests as curl_requests
+import requests as std_requests
+
+url = "https://target.com"
+
+# 对比: 标准 requests vs curl-cffi
+r1 = std_requests.get(url)
+r2 = curl_requests.get(url, impersonate="chrome131")
+
+print(f"requests:  {r1.status_code} | {len(r1.text)} bytes")
+print(f"curl-cffi: {r2.status_code} | {len(r2.text)} bytes")
+
+# 如果 requests 返回 403/503 而 curl-cffi 返回 200
+# → TLS 指纹被检测
+
+# 如果都返回 403
+# → 可能是 IP 被拦截，需要换代理
+
+# 如果 curl-cffi 返回 503 + "Just a moment"
+# → 需要通过 JS Challenge (浏览器自动化)
+```
+
+## 六、WAF 对比
+
+```
+┌──────────────┬────────────┬────────────┬────────────┐
+│              │ Cloudflare │ Akamai     │ PerimeterX │
+├──────────────┼────────────┼────────────┼────────────┤
+│ TLS 检测      │ ✓ 严格     │ ✓ 严格     │ ✓ 中等     │
+│ JS Challenge │ ✓          │ ✓ (复杂)   │ ✓          │
+│ 行为分析      │ 基础       │ 深度       │ 深度       │
+│ Cookie 机制   │ __cf_bm   │ _abck      │ _px3       │
+│ 绕过难度      │ ★★★☆☆    │ ★★★★★    │ ★★★★☆    │
+│ curl-cffi    │ 大部分可过  │ 不够       │ 不够       │
+│ 浏览器自动化  │ 可过       │ 可过       │ 可过       │
+│ 市场份额      │ ~80%      │ ~10%       │ ~5%        │
+└──────────────┴────────────┴────────────┴────────────┘
+
+实际策略:
+  Cloudflare → curl-cffi + 住宅代理 (大部分场景够用)
+  Akamai     → Playwright + stealth (必须浏览器)
+  PerimeterX → Playwright + stealth (必须浏览器)
+```

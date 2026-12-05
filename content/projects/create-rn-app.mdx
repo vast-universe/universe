@@ -1,0 +1,273 @@
+---
+title: 从零设计一个企业级 React Native 脚手架
+description: 分享如何设计和实现一个基于 Expo 的 React Native 项目脚手架，包含架构设计、技术选型和实现细节
+date: 2024-12-28
+tags: ['react-native', 'expo', 'cli', 'scaffold', '架构设计']
+---
+
+# 从零设计一个企业级 React Native 脚手架
+
+最近在做 React Native 项目时，发现每次新建项目都要重复配置 Redux、Axios、国际化等基础设施，非常繁琐。于是决定做一个脚手架来解决这个问题。
+
+本文分享整个设计和实现过程。
+
+## 为什么要做脚手架？
+
+每次新建 Expo 项目后，通常需要：
+
+1. 安装状态管理库（Redux Toolkit + 持久化）
+2. 配置 HTTP 请求（Axios + 拦截器）
+3. 配置国际化（i18next）
+4. 配置 UI 样式方案（NativeWind）
+5. 配置代码规范（Husky + Prettier）
+6. 配置环境变量
+7. 修改入口文件，注入 Provider
+
+这些工作重复且容易出错。一个好的脚手架应该：
+
+- **一键生成**：交互式选择需要的功能
+- **开箱即用**：生成的代码可以直接运行
+- **可扩展**：方便添加新的功能模块
+
+## 架构设计
+
+### 双仓库架构
+
+采用了 CLI + 模板仓库的分离架构：
+
+```
+┌─────────────────┐     拉取模板      ┌─────────────────┐
+│  create-rn-app  │ ───────────────> │ expo-template-rn │
+│    (CLI 工具)    │                  │   (模板仓库)      │
+└─────────────────┘                  └─────────────────┘
+```
+
+CLI 负责交互和流程控制，模板仓库负责代码模板，职责分离。
+
+### CLI 模块化设计
+
+CLI 内部按职责拆分为多个模块：
+
+```
+create-rn-app/
+├── index.js          # 主入口，流程控制
+├── src/
+│   ├── config.js     # 配置常量
+│   ├── prompts.js    # 交互式提示
+│   ├── installer.js  # 依赖安装
+│   ├── features.js   # 模板复制
+│   └── configure.js  # 入口文件配置
+```
+
+每个模块职责单一：
+
+- `config.js`：定义模板仓库地址、依赖映射、feature 映射
+- `prompts.js`：处理用户交互，收集配置选项
+- `installer.js`：执行 npm install、特殊库安装（如 NativeWind）
+- `features.js`：从模板仓库复制功能模块到目标项目
+- `configure.js`：自动修改入口文件，注入 Provider 和导入语句
+
+### 模板仓库设计
+
+模板仓库采用 feature 模块化设计：
+
+```
+expo-template-rn/
+└── features/
+    ├── feature-redux/      # Redux 状态管理
+    ├── feature-axios/      # HTTP 请求
+    ├── feature-i18n/       # 国际化
+    ├── feature-form/       # 表单验证
+    ├── feature-toast/      # 消息提示
+    ├── feature-nativewind/ # UI 样式
+    ├── feature-lint/       # 代码规范
+    └── feature-env/        # 环境变量
+```
+
+每个 feature 是独立的功能单元，包含完整的代码和配置。
+
+## 核心实现
+
+### 1. 配置映射
+
+在 `config.js` 中定义依赖和目标路径的映射：
+
+```javascript
+// 依赖映射
+export const LIBRARIES = {
+  redux: ['@reduxjs/toolkit', 'react-redux', 'redux-persist', '@react-native-async-storage/async-storage'],
+  axios: ['axios'],
+  form: ['react-hook-form', 'zod', '@hookform/resolvers'],
+  // ...
+};
+
+// feature 到目标目录的映射
+export const FEATURES = {
+  redux: { name: 'feature-redux', dest: 'store' },
+  axios: { name: 'feature-axios', dest: 'services' },
+  i18n: { name: 'feature-i18n', dest: 'lib/i18n' },
+  form: { name: 'feature-form', dest: 'lib/form' },
+  toast: { name: 'feature-toast', dest: 'lib/toast' },
+  // ...
+};
+```
+
+这样设计的好处是：
+- 添加新功能只需要在配置中增加映射
+- 目标目录可以灵活调整
+
+### 2. 模板复制策略
+
+复制模板时，优先从本地复制（开发时），否则从远程 Git 仓库拉取：
+
+```javascript
+async function copyFeature(featureName, targetDir, destDir, templateDir) {
+  const destPath = path.join(targetDir, destDir);
+  
+  // 1. 优先本地（开发时）
+  const localPath = path.join(templateDir, `features/${featureName}`);
+  if (await fs.pathExists(localPath)) {
+    await fs.copy(localPath, destPath);
+    return;
+  }
+  
+  // 2. 远程拉取（发布后）
+  const emitter = degit(`${TEMPLATE_REPO}/features/${featureName}`);
+  await emitter.clone(destPath);
+}
+```
+
+使用 [degit](https://github.com/Rich-Harris/degit) 而不是 git clone，因为它只下载文件，不包含 .git 历史，速度更快。
+
+### 3. 入口文件自动配置
+
+这是最复杂的部分。需要自动修改 `app/_layout.tsx`：
+
+1. 添加 import 语句
+2. 用 Provider 包裹组件
+3. 添加 Toast 组件
+
+```javascript
+// 根据选择的功能，生成 import 语句
+const imports = [];
+if (stateLib === 'redux') {
+  imports.push(`import { Provider } from 'react-redux';`);
+  imports.push(`import { store, persistor } from '@/store';`);
+}
+if (extraLibs.includes('i18n')) {
+  imports.push(`import '@/lib/i18n';`);
+}
+// ...
+
+// 用正则替换 return 语句，包裹 Provider
+if (stateLib === 'redux' && extraLibs.includes('toast')) {
+  content = content.replace(
+    /return\s*(<[^;]+);/,
+    `return (
+    <Provider store={store}>
+      <PersistGate loading={null} persistor={persistor}>
+        $1
+        <Toast />
+      </PersistGate>
+    </Provider>
+  );`
+  );
+}
+```
+
+这里有个坑：Toast 必须放在 Provider 内部，否则会报 JSX 语法错误。
+
+### 4. NativeWind 特殊处理
+
+NativeWind v5 的安装比较特殊，需要：
+
+1. 添加 `overrides` 到 package.json（解决依赖冲突）
+2. 使用 `npx expo install` 安装（而不是 npm install）
+3. 复制配置文件（metro.config.js、postcss.config.mjs 等）
+4. 更新 tsconfig.json
+
+```javascript
+async function installNativeWind(targetDir) {
+  // 1. 添加 overrides
+  const pkg = await fs.readJson(pkgPath);
+  pkg.overrides = { lightningcss: '1.30.1' };
+  await fs.writeJson(pkgPath, pkg);
+
+  // 2. 使用 expo install
+  execSync('npx expo install nativewind@preview react-native-css ...', { cwd: targetDir });
+  
+  // 3. 安装 cn + cva 工具链
+  execSync('npm install clsx tailwind-merge class-variance-authority', { cwd: targetDir });
+}
+```
+
+## 目录结构设计
+
+生成的项目采用企业级目录结构：
+
+```
+my-app/
+├── app/                # expo-router 页面
+├── store/              # Redux 状态管理
+├── services/           # API 服务层
+├── lib/                # 第三方库封装
+│   ├── i18n/
+│   ├── form/
+│   └── toast/
+├── components/         # UI 组件
+└── .env                # 环境变量
+```
+
+设计原则：
+- `store/`：状态管理独立，因为它是核心基础设施
+- `services/`：API 层独立，包含请求封装和业务服务
+- `lib/`：第三方库封装统一放这里，方便管理
+- `components/`：UI 组件，可以进一步按业务拆分
+
+## 技术选型
+
+| 功能 | 选型 | 理由 |
+|------|------|------|
+| 状态管理 | Redux Toolkit + redux-persist | 官方推荐，生态成熟 |
+| HTTP | Axios | 拦截器强大，使用广泛 |
+| 国际化 | i18next | React 生态最流行 |
+| UI 样式 | NativeWind v5 | Tailwind 语法，开发效率高 |
+| 表单 | react-hook-form + zod | 轻量、类型安全 |
+| 代码规范 | Husky + Prettier | 提交时自动格式化 |
+
+## 遇到的问题
+
+### 1. Expo 新版本的变化
+
+Expo SDK 50+ 默认使用 expo-router，项目结构和之前不同。需要执行 `npm run reset-project` 来清理示例代码。
+
+### 2. NativeWind v5 兼容性
+
+NativeWind v5 还在 preview 阶段，需要添加 `overrides` 解决 lightningcss 版本冲突。
+
+### 3. 入口文件注入顺序
+
+Redux Provider 和 Toast 的注入顺序很重要，Toast 必须在 Provider 内部，否则会报语法错误。
+
+## 后续计划
+
+- [ ] 添加更多 UI 组件模板
+- [ ] 支持 Zustand 作为状态管理选项
+- [ ] 添加单元测试模板
+- [ ] 支持 monorepo 项目结构
+
+## 总结
+
+设计一个脚手架的关键点：
+
+1. **模块化**：CLI 和模板分离，功能按 feature 拆分
+2. **可配置**：通过配置映射来管理依赖和路径
+3. **自动化**：自动修改入口文件，减少手动操作
+4. **可扩展**：添加新功能只需要增加配置和模板
+
+希望这篇文章对你有帮助。如果你也在做类似的工具，欢迎交流。
+
+## 相关链接
+
+- [GitHub - create-rn-app](https://github.com/vast-universe/create-rn-app)
+- [GitHub - expo-template-rn](https://github.com/vast-universe/expo-template-rn)

@@ -1,0 +1,738 @@
+---
+title: 桌面软件逆向
+description: Windows/macOS/Linux 二进制程序的逆向分析、调试与破解技术
+date: 2025-01-06
+tags: ['逆向', '二进制', 'IDA', '调试']
+---
+
+# 桌面软件逆向
+
+Web 逆向面对的是 JS/WASM，桌面软件逆向面对的是编译后的机器码。难度更高，但方法论相通：定位关键逻辑 → 理解算法 → 修改或重写。
+
+## 与 Web 逆向的区别
+
+```
+┌──────────────┬──────────────────────┬──────────────────────┐
+│              │ Web 逆向              │ 桌面软件逆向           │
+├──────────────┼──────────────────────┼──────────────────────┤
+│ 目标语言      │ JS / WASM            │ C/C++/Rust/Go/.NET   │
+│ 分析对象      │ 源码 (混淆后)         │ 机器码 / 字节码       │
+│ 主要工具      │ DevTools / webcrack  │ IDA / Ghidra / x64dbg│
+│ 调试方式      │ 浏览器断点            │ 调试器附加进程        │
+│ 反调试        │ 少                   │ 常见且复杂            │
+│ 加壳保护      │ 无                   │ VMProtect/Themida 等 │
+│ 网络分析      │ DevTools Network     │ Wireshark / API Monitor│
+│ 修改方式      │ Hook JS / 替换文件   │ 二进制补丁 / DLL 注入 │
+│ 入门难度      │ ★★☆☆☆              │ ★★★★☆              │
+└──────────────┴──────────────────────┴──────────────────────┘
+```
+
+## 一、逆向工具链
+
+### 反汇编 / 反编译
+
+```
+┌──────────────┬──────────┬──────────────────────────────┐
+│ 工具          │ 价格      │ 特点                          │
+├──────────────┼──────────┼──────────────────────────────┤
+│ IDA Pro      │ $1500+   │ 行业标准，反编译质量最高        │
+│ Ghidra       │ 免费      │ NSA 开源，功能接近 IDA         │
+│ Binary Ninja │ $300+    │ 现代 UI，API 友好              │
+│ Cutter       │ 免费      │ rizin 前端，适合入门           │
+│ Hopper       │ $99      │ macOS 原生，Objective-C 友好   │
+│ radare2      │ 免费      │ CLI，脚本能力强                │
+└──────────────┴──────────┴──────────────────────────────┘
+
+推荐:
+  入门 → Ghidra (免费 + 功能全)
+  专业 → IDA Pro (反编译质量无敌)
+  macOS → Hopper (ObjC/Swift 分析)
+```
+
+### 调试器
+
+```
+┌──────────────┬──────────┬──────────────────────────────┐
+│ 工具          │ 平台      │ 特点                          │
+├──────────────┼──────────┼──────────────────────────────┤
+│ x64dbg       │ Windows  │ 开源，OllyDbg 继任者           │
+│ WinDbg       │ Windows  │ 微软官方，内核调试              │
+│ lldb         │ macOS    │ Xcode 自带，Apple 平台标配     │
+│ gdb          │ Linux    │ GNU 调试器，最通用              │
+│ Cheat Engine │ Windows  │ 内存搜索修改，游戏逆向常用      │
+└──────────────┴──────────┴──────────────────────────────┘
+```
+
+### 辅助工具
+
+```
+监控类:
+  Process Monitor (ProcMon) → 文件/注册表/网络活动监控
+  API Monitor              → Win32 API 调用监控
+  Process Explorer         → 进程详情查看
+  Wireshark               → 网络抓包
+
+PE/ELF 分析:
+  CFF Explorer            → PE 文件结构查看
+  PE-bear                 → PE 编辑器
+  readelf / objdump       → ELF 分析 (Linux)
+  otool / MachOView       → Mach-O 分析 (macOS)
+
+.NET / Java:
+  dnSpy                   → .NET 反编译 + 调试 (神器)
+  ILSpy                   → .NET 反编译
+  JD-GUI / JADX           → Java 反编译
+  Recaf                   → Java 字节码编辑
+
+脱壳:
+  Detect It Easy (DIE)    → 查壳工具
+  Exeinfo PE              → 查壳 + 编译器识别
+  UPX                     → UPX 壳自带脱壳 (upx -d)
+  Scylla                  → IAT 重建 (手动脱壳后)
+```
+
+## 二、静态分析
+
+### Ghidra 基本流程
+
+```
+1. 创建项目 → File → New Project
+2. 导入二进制 → File → Import File → 选择 .exe / ELF / Mach-O
+3. 自动分析 → Analysis → Auto Analyze (默认选项即可)
+4. 分析完成后:
+   → Symbol Tree: 查看函数列表、导入导出
+   → Listing: 反汇编视图
+   → Decompile: 反编译伪 C 代码 (核心)
+   → Defined Strings: 字符串列表 (逆向入口)
+
+常用操作:
+  L        → 重命名标签/函数
+  ;        → 添加注释
+  T        → 修改数据类型
+  Ctrl+E   → 编辑字节 (补丁)
+  X        → 查看交叉引用 (谁调用了这个函数)
+  G        → 跳转到地址
+```
+
+### 字符串分析 — 最快的入口
+
+```
+逆向第一步几乎总是搜索字符串:
+
+场景 1: 找注册验证逻辑
+  → 搜索 "license", "serial", "register", "trial", "expired"
+  → 找到字符串 → 交叉引用 → 定位到验证函数
+
+场景 2: 找网络请求
+  → 搜索 "https://", "api.", "token", "auth"
+  → 定位 API 端点和认证逻辑
+
+场景 3: 找加密逻辑
+  → 搜索 "AES", "RSA", "encrypt", "decrypt", "key"
+  → 或搜索加密常量 (同 WASM 逆向中的方法)
+
+场景 4: 找错误提示
+  → 搜索用户可见的错误信息
+  → "Invalid license" → 交叉引用 → 找到校验分支
+```
+
+### 识别编译器和框架
+
+```bash
+# Detect It Easy — 识别编译器、加壳、框架
+$ diec target.exe
+# → Compiler: MSVC 2022
+# → Linker: Microsoft Linker 14.x
+# → Packer: UPX 4.x  (如果有壳)
+
+# 常见识别结果:
+#   MSVC      → C/C++ (Windows 原生)
+#   GCC/Clang → C/C++ (跨平台)
+#   Go        → Go 语言 (特征: 大量 runtime 函数)
+#   Rust      → Rust (特征: panic handler, alloc)
+#   .NET      → C#/VB.NET (用 dnSpy 直接反编译)
+#   PyInstaller → Python 打包 (可以提取 .pyc)
+#   Electron  → JS + Chromium (解包 asar 即可)
+```
+
+### 不同语言的逆向策略
+
+```
+C/C++ (MSVC/GCC):
+  → IDA/Ghidra 反编译
+  → 质量最高，接近源码
+  → 关注虚函数表 (vtable) 还原类结构
+
+Go:
+  → 函数名通常保留 (package.Function 格式)
+  → 字符串不是 null-terminated，需要注意长度
+  → 用 GoReSym 恢复符号信息
+  → IDA 插件: go_parser
+
+Rust:
+  → 函数名经过 mangling，但可以 demangle
+  → panic 信息包含源码路径 (信息泄露)
+  → 大量 unwrap/expect 调用可以定位关键逻辑
+
+.NET (C#):
+  → dnSpy 直接反编译出接近源码的 C#
+  → 可以直接在 dnSpy 中修改代码并重新编译
+  → 混淆器: ConfuserEx, .NET Reactor, Dotfuscator
+  → 反混淆: de4dot
+
+Java:
+  → JADX 反编译出 Java 源码
+  → 可以修改 .class 文件重新打包
+  → 混淆器: ProGuard, Allatori
+  → 反混淆: 重命名 + 理解逻辑
+
+Python (PyInstaller):
+  → pyinstxtractor 提取 .pyc
+  → uncompyle6 / decompyle3 反编译 .pyc
+  → 几乎能还原完整源码
+
+Electron:
+  → 解包: npx asar extract app.asar output/
+  → 直接得到 JS 源码 (可能混淆)
+  → 和 Web 逆向一样处理
+```
+
+## 三、动态分析
+
+### x64dbg 调试 (Windows)
+
+```
+基本操作:
+  F2       → 设置/取消断点
+  F7       → 单步步入 (进入函数)
+  F8       → 单步步过 (不进入函数)
+  F9       → 运行到下一个断点
+  Ctrl+G   → 跳转到地址
+  Ctrl+F   → 搜索指令/字符串
+
+断点类型:
+  软件断点 (F2)     → 替换指令为 INT3 (0xCC)
+  硬件断点          → 用 CPU 调试寄存器，不修改代码
+  内存断点          → 监控内存读/写/执行
+  条件断点          → 满足条件才中断
+
+实用技巧:
+  → 在 API 调用上设断点:
+    bp CreateFileW        → 监控文件操作
+    bp RegOpenKeyExW      → 监控注册表
+    bp send / recv        → 监控网络
+    bp MessageBoxW        → 拦截弹窗
+
+  → 条件断点过滤:
+    bp CreateFileW, [esp+4]=="license.dat"
+    → 只在打开 license.dat 时中断
+```
+
+### API 监控
+
+```python
+# API Monitor — 监控 Win32 API 调用
+# 比调试器更高效地了解程序行为
+
+# 常见监控目标:
+#   文件操作: CreateFile, ReadFile, WriteFile
+#   注册表:   RegOpenKey, RegQueryValue, RegSetValue
+#   网络:     connect, send, recv, HttpSendRequest
+#   加密:     CryptEncrypt, CryptDecrypt, BCryptEncrypt
+#   进程:     CreateProcess, VirtualAlloc, WriteProcessMemory
+
+# 典型场景: 找到软件读取 license 文件的位置
+# 1. API Monitor 监控 CreateFileW
+# 2. 启动目标软件
+# 3. 找到 CreateFileW("C:\...\license.dat", ...)
+# 4. 查看调用栈 → 定位到验证函数地址
+# 5. 在 IDA/Ghidra 中分析该函数
+```
+
+### Frida 动态插桩 (跨平台)
+
+```python
+# Frida 不仅能 Hook 移动端，桌面端同样适用
+
+import frida
+
+# 附加到运行中的进程
+session = frida.attach("target.exe")
+
+# 或者启动并附加
+# session = frida.spawn("target.exe")
+
+script = session.create_script("""
+// Hook Windows API
+var CreateFileW = Module.getExportByName('kernel32.dll', 'CreateFileW');
+Interceptor.attach(CreateFileW, {
+    onEnter: function(args) {
+        var filename = args[0].readUtf16String();
+        if (filename.includes('license') || filename.includes('key')) {
+            console.log('[CreateFileW] ' + filename);
+            console.log(Thread.backtrace(this.context, Backtracer.ACCURATE)
+                .map(DebugSymbol.fromAddress).join('\\n'));
+        }
+    }
+});
+
+// Hook 自定义函数 (已知地址)
+var checkLicense = ptr('0x00401234');  // 从 IDA 中找到的地址
+Interceptor.attach(checkLicense, {
+    onEnter: function(args) {
+        console.log('[checkLicense] arg0:', args[0].readUtf8String());
+    },
+    onLeave: function(retval) {
+        console.log('[checkLicense] return:', retval.toInt32());
+        // 强制返回 1 (绕过验证)
+        retval.replace(ptr(1));
+    }
+});
+""")
+
+script.on('message', lambda msg, data: print(msg))
+script.load()
+input()  # 保持运行
+```
+
+```javascript
+// macOS: Hook Objective-C 方法
+if (ObjC.available) {
+    var NSUserDefaults = ObjC.classes.NSUserDefaults;
+    Interceptor.attach(
+        NSUserDefaults['- objectForKey:'].implementation, {
+        onEnter: function(args) {
+            var key = ObjC.Object(args[2]).toString();
+            if (key.includes('license') || key.includes('trial')) {
+                console.log('[NSUserDefaults] key:', key);
+            }
+        },
+        onLeave: function(retval) {
+            console.log('[NSUserDefaults] value:', ObjC.Object(retval).toString());
+        }
+    });
+}
+```
+
+## 四、常见保护与绕过
+
+### 反调试检测
+
+```
+Windows 常见反调试:
+  1. IsDebuggerPresent()
+     → 检查 PEB.BeingDebugged 标志
+     → 绕过: Hook 返回 0，或直接修改 PEB
+
+  2. NtQueryInformationProcess(ProcessDebugPort)
+     → 查询调试端口
+     → 绕过: Hook 返回 STATUS_SUCCESS + port=0
+
+  3. CheckRemoteDebuggerPresent()
+     → 检查是否有远程调试器
+     → 绕过: Hook 返回 FALSE
+
+  4. 时间检测
+     → rdtsc / QueryPerformanceCounter
+     → 单步调试时时间差异巨大
+     → 绕过: Hook 时间函数返回正常值
+
+  5. 硬件断点检测
+     → GetThreadContext 检查 DR0-DR3
+     → 绕过: Hook GetThreadContext 清零 DR 寄存器
+
+  6. 异常处理
+     → 故意触发异常，检查是否被调试器接管
+     → 绕过: 让调试器不处理特定异常
+
+通用绕过:
+  → ScyllaHide (x64dbg 插件，一键反反调试)
+  → TitanHide (内核级隐藏调试器)
+```
+
+### 软件加壳
+
+```
+常见壳:
+  UPX          → 压缩壳，最简单，upx -d 直接脱
+  Themida      → 商业壳，虚拟化保护
+  VMProtect    → 代码虚拟化，最难脱
+  ASPack       → 压缩壳，较老
+  .NET Reactor → .NET 专用壳
+
+脱壳思路:
+  1. 查壳 (DIE / Exeinfo PE)
+  2. 简单壳 → 工具自动脱 (UPX)
+  3. 中等壳 → ESP 定律 / 内存断点法
+  4. 复杂壳 → dump + IAT 重建 (Scylla)
+  5. 虚拟化壳 → 不脱壳，直接分析虚拟机指令
+
+ESP 定律 (通用脱壳):
+  1. 运行到 OEP (壳的入口)
+  2. 在 ESP 指向的地址设硬件断点 (访问)
+  3. F9 运行 → 断在壳解压完成后
+  4. 单步找到原始 OEP
+  5. dump 内存 + Scylla 修复 IAT
+```
+
+### 代码虚拟化 (VMProtect)
+
+```
+VMProtect 原理:
+  → 把 x86 指令转换成自定义虚拟机字节码
+  → 程序运行时由内置 VM 解释执行
+  → 每次编译生成不同的 VM 和字节码
+  → 极大增加逆向难度
+
+分析策略:
+  1. 不要试图还原 VM 字节码 (成本太高)
+  2. 关注 VM 的输入输出
+     → VM 入口: 参数压栈 → 进入 VM handler
+     → VM 出口: 结果在寄存器/栈中
+  3. 用 Frida/调试器 Hook VM 入口和出口
+     → 观察输入输出关系
+     → 黑盒分析算法
+  4. 对于验证逻辑:
+     → 找到验证函数的调用点
+     → 在调用点修改返回值 (不需要理解 VM 内部)
+```
+
+## 五、.NET 逆向实战
+
+```
+.NET 是最容易逆向的平台:
+  → IL 字节码包含完整的类型信息
+  → dnSpy 反编译质量接近源码
+  → 可以直接修改 IL 并重新编译
+```
+
+### dnSpy 工作流
+
+```
+1. 打开 dnSpy → File → Open → 选择 .exe 或 .dll
+2. 左侧树形结构浏览命名空间和类
+3. 双击方法 → 查看反编译的 C# 代码
+4. 右键方法 → Edit Method (C#) → 直接修改代码
+5. File → Save Module → 保存修改后的程序
+
+常见修改:
+  → 把 if (!isLicensed) 改成 if (false)
+  → 把验证方法改成 return true
+  → 删除试用期检查
+  → 修改服务器地址 (测试用)
+```
+
+```csharp
+// dnSpy 中看到的典型验证逻辑:
+public bool CheckLicense(string key)
+{
+    if (string.IsNullOrEmpty(key))
+        return false;
+
+    string hash = ComputeHash(key);
+    return hash == "expected_hash_value";
+}
+
+// 修改为:
+public bool CheckLicense(string key)
+{
+    return true;  // 始终返回 true
+}
+```
+
+### .NET 反混淆
+
+```bash
+# de4dot — .NET 反混淆工具
+$ de4dot target.exe -o target_clean.exe
+
+# 支持的混淆器:
+#   ConfuserEx, .NET Reactor, Dotfuscator,
+#   Eazfuscator, Babel, Crypto Obfuscator, ...
+
+# 处理后:
+#   → 方法名/变量名恢复 (如果可能)
+#   → 字符串解密
+#   → 控制流还原
+#   → 代理调用内联
+```
+
+## 六、网络协议逆向
+
+### 抓包分析
+
+```
+桌面软件的网络请求不像浏览器那样透明:
+
+工具选择:
+  HTTP/HTTPS → Fiddler / Charles / mitmproxy
+  TCP/UDP    → Wireshark
+  API 调用   → API Monitor (Windows)
+
+HTTPS 抓包:
+  方案 1: 系统代理 + CA 证书
+    → 设置系统代理指向 mitmproxy
+    → 安装 mitmproxy CA 证书
+    → 大部分软件会走系统代理
+
+  方案 2: 软件不走系统代理
+    → Proxifier 强制所有流量走代理
+    → 或 iptables 透明代理 (Linux)
+
+  方案 3: 软件有证书固定
+    → Frida Hook SSL_CTX_set_verify
+    → 或 Hook 证书校验函数返回成功
+```
+
+```python
+# Frida 绕过桌面软件的 SSL 证书校验
+
+script_code = """
+// Hook OpenSSL
+var SSL_CTX_set_verify = Module.getExportByName(null, 'SSL_CTX_set_verify');
+if (SSL_CTX_set_verify) {
+    Interceptor.attach(SSL_CTX_set_verify, {
+        onEnter: function(args) {
+            // 设置 verify_mode 为 SSL_VERIFY_NONE (0)
+            args[1] = ptr(0);
+            console.log('[SSL] Certificate verification disabled');
+        }
+    });
+}
+
+// Hook WinHTTP (Windows)
+var WinHttpSetOption = Module.getExportByName(
+    'winhttp.dll', 'WinHttpSetOption');
+if (WinHttpSetOption) {
+    Interceptor.attach(WinHttpSetOption, {
+        onEnter: function(args) {
+            var option = args[1].toInt32();
+            // WINHTTP_OPTION_SECURITY_FLAGS = 31
+            if (option === 31) {
+                // 设置忽略所有证书错误
+                args[2].writeU32(0x00003300);
+            }
+        }
+    });
+}
+"""
+```
+
+### 协议分析
+
+```
+自定义协议分析步骤:
+
+1. Wireshark 抓包
+   → 过滤目标 IP/端口
+   → 观察数据包格式
+
+2. 识别协议结构
+   → 固定头部 (magic bytes, version, length)
+   → 消息类型字段
+   → 数据载荷
+   → 校验和/签名
+
+3. 对比多次请求
+   → 找出固定字段和动态字段
+   → 动态字段可能是: 序列号、时间戳、加密数据
+
+4. 结合静态分析
+   → 在 IDA 中搜索 send/recv 调用
+   → 追踪数据从构造到发送的过程
+   → 理解序列化/加密逻辑
+
+5. Python 重写
+   → 用 struct 模块构造二进制协议
+   → 用 socket 直接通信
+```
+
+```python
+import struct
+import socket
+
+# 自定义协议重写示例
+def build_packet(msg_type, payload):
+    """构造自定义协议数据包"""
+    magic = b'\x7f\x45'          # 魔数 (从抓包中发现)
+    version = struct.pack('B', 1) # 版本号
+    ptype = struct.pack('H', msg_type)  # 消息类型
+    length = struct.pack('I', len(payload))  # 载荷长度
+    checksum = struct.pack('I', sum(payload) & 0xFFFFFFFF)  # 校验和
+
+    return magic + version + ptype + length + payload + checksum
+
+def send_request(host, port, msg_type, payload):
+    """发送自定义协议请求"""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.connect((host, port))
+    packet = build_packet(msg_type, payload)
+    sock.send(packet)
+    response = sock.recv(4096)
+    sock.close()
+    return response
+```
+
+## 七、二进制补丁
+
+### 常见补丁手法
+
+```
+x86/x64 常用补丁指令:
+
+1. NOP 填充 (跳过检查)
+   原始: call check_license    → E8 xx xx xx xx
+   补丁: nop nop nop nop nop  → 90 90 90 90 90
+
+2. 强制跳转 (跳过分支)
+   原始: jnz fail_label        → 75 xx
+   补丁: jmp fail_label         → EB xx  (无条件跳转)
+   或:   nop nop               → 90 90  (不跳转)
+
+3. 修改返回值
+   原始: (复杂验证逻辑)
+   补丁: mov eax, 1; ret       → B8 01 00 00 00 C3
+
+4. 修改条件
+   原始: jz  (等于则跳)        → 74 xx
+   补丁: jnz (不等于则跳)      → 75 xx
+```
+
+### 用 Python 打补丁
+
+```python
+import shutil
+
+def patch_binary(src, dst, patches):
+    """
+    对二进制文件打补丁
+    patches: [(offset, original_bytes, new_bytes), ...]
+    """
+    shutil.copy2(src, dst)
+
+    with open(dst, 'r+b') as f:
+        for offset, original, new_bytes in patches:
+            f.seek(offset)
+            current = f.read(len(original))
+
+            if current != original:
+                print(f"[!] 0x{offset:X}: 期望 {original.hex()} 实际 {current.hex()}")
+                continue
+
+            f.seek(offset)
+            f.write(new_bytes)
+            print(f"[+] 0x{offset:X}: {original.hex()} → {new_bytes.hex()}")
+
+# 使用
+patches = [
+    # (偏移, 原始字节, 新字节)
+    (0x1234, b'\x74\x0A', b'\x90\x90'),      # jz → nop nop
+    (0x5678, b'\xE8\x12\x34\x56\x78',         # call check →
+             b'\xB8\x01\x00\x00\x00'),         # mov eax, 1
+]
+
+patch_binary("target.exe", "target_patched.exe", patches)
+```
+
+## 八、DLL 注入
+
+```
+DLL 注入: 把自己的代码加载到目标进程中运行
+
+用途:
+  → Hook 函数 (修改行为)
+  → 监控 API 调用
+  → 绕过验证
+  → 添加功能
+
+常见注入方式:
+  1. CreateRemoteThread
+     → 在目标进程中创建线程执行 LoadLibrary
+     → 最经典的方式
+
+  2. SetWindowsHookEx
+     → 通过消息钩子注入
+     → 适合 GUI 程序
+
+  3. AppInit_DLLs
+     → 注册表配置，所有 GUI 进程自动加载
+     → 全局注入
+
+  4. DLL 劫持 (DLL Hijacking)
+     → 把同名 DLL 放在程序目录
+     → 利用 DLL 搜索顺序优先加载
+     → 最隐蔽，不需要额外注入工具
+```
+
+```c
+// hook.dll — 简单的 Hook DLL 示例
+#include <windows.h>
+
+// 原始函数指针
+typedef BOOL (*CheckLicense_t)(const char* key);
+CheckLicense_t OriginalCheckLicense = NULL;
+
+// Hook 函数
+BOOL HookedCheckLicense(const char* key) {
+    // 记录调用
+    OutputDebugStringA("[Hook] CheckLicense called");
+    // 始终返回 TRUE
+    return TRUE;
+}
+
+BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
+    if (reason == DLL_PROCESS_ATTACH) {
+        // 安装 Hook (使用 MinHook 或手动修改 IAT)
+        // MH_CreateHook(target_addr, HookedCheckLicense, &OriginalCheckLicense);
+        // MH_EnableHook(target_addr);
+    }
+    return TRUE;
+}
+```
+
+## 九、逆向分析流程总结
+
+```
+┌──────────────────────────────────────────────────────────┐
+│              桌面软件逆向流程                               │
+├──────────────────────────────────────────────────────────┤
+│                                                          │
+│  1. 信息收集                                              │
+│     → DIE 查壳/识别编译器                                 │
+│     → strings 提取字符串                                  │
+│     → ProcMon 监控运行时行为                              │
+│                                                          │
+│  2. 脱壳 (如果有壳)                                       │
+│     → UPX: upx -d                                        │
+│     → 其他: ESP 定律 / dump + Scylla                     │
+│                                                          │
+│  3. 静态分析                                              │
+│     → Ghidra/IDA 反编译                                  │
+│     → 字符串搜索定位关键函数                              │
+│     → 交叉引用追踪调用链                                  │
+│                                                          │
+│  4. 动态分析                                              │
+│     → x64dbg/lldb 断点调试                               │
+│     → Frida Hook 关键函数                                │
+│     → API Monitor 监控系统调用                            │
+│                                                          │
+│  5. 理解逻辑                                              │
+│     → 结合静态 + 动态分析                                 │
+│     → 重命名函数/变量，添加注释                           │
+│     → 画出关键流程图                                      │
+│                                                          │
+│  6. 修改/重写                                             │
+│     → 二进制补丁 (NOP / 改跳转 / 改返回值)               │
+│     → DLL 注入 Hook                                      │
+│     → Frida 运行时修改                                   │
+│     → Python 重写协议/算法                                │
+│                                                          │
+│  难度评估:                                                │
+│    .NET/Java/Python 打包 → ★☆☆☆☆ (接近源码)           │
+│    Electron             → ★★☆☆☆ (就是 Web 逆向)       │
+│    C/C++ 无壳           → ★★★☆☆                       │
+│    C/C++ 有壳           → ★★★★☆                       │
+│    VMProtect/Themida    → ★★★★★                       │
+│                                                          │
+└──────────────────────────────────────────────────────────┘
+```

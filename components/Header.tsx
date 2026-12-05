@@ -65,7 +65,7 @@ export default function Header() {
                   <Link
                     href={item.href}
                     className={`text-sm transition-colors hover:text-primary ${
-                      pathname === item.href || pathname.startsWith(item.href + '/')
+                      (item.href === '/' ? pathname === '/' : pathname === item.href || pathname.startsWith(item.href + '/'))
                         ? 'text-primary font-semibold'
                         : 'text-neutral-100'
                     }`}
@@ -140,13 +140,13 @@ export default function Header() {
                   href={item.href}
                   onClick={() => setMenuOpen(false)}
                   className={`flex items-center gap-3 px-4 py-3 rounded-lg transition-all ${
-                    pathname === item.href || pathname.startsWith(item.href + '/')
+                    (item.href === '/' ? pathname === '/' : pathname === item.href || pathname.startsWith(item.href + '/'))
                       ? 'bg-primary/10 text-primary font-semibold'
                       : 'text-foreground hover:bg-neutral-300'
                   }`}
                 >
                   {item.label}
-                  {(pathname === item.href || pathname.startsWith(item.href + '/')) && (
+                  {(item.href === '/' ? pathname === '/' : pathname === item.href || pathname.startsWith(item.href + '/')) && (
                     <span className="ml-auto w-1.5 h-1.5 rounded-full bg-primary" />
                   )}
                 </Link>

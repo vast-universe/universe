@@ -1,0 +1,170 @@
+---
+title: TypeScript 进阶
+description: 高级类型、类型体操与实战技巧
+date: 2024-12-23
+tags: ['TypeScript', '前端']
+---
+
+# TypeScript 进阶
+
+掌握高级类型技巧，写出更健壮的代码。
+
+## 条件类型
+
+```typescript
+type IsString<T> = T extends string ? true : false
+
+type A = IsString<string>  // true
+type B = IsString<number>  // false
+
+// 内置条件类型
+type NonNullable<T> = T extends null | undefined ? never : T
+type Extract<T, U> = T extends U ? T : never
+type Exclude<T, U> = T extends U ? never : T
+```
+
+## infer 关键字
+
+在条件类型中推断类型：
+
+```typescript
+// 获取函数返回类型
+type ReturnType<T> = T extends (...args: any[]) => infer R ? R : never
+
+// 获取 Promise 的值类型
+type Awaited<T> = T extends Promise<infer U> ? U : T
+
+// 获取数组元素类型
+type ElementType<T> = T extends (infer U)[] ? U : never
+```
+
+## 模板字面量类型
+
+```typescript
+type EventName = 'click' | 'focus' | 'blur'
+type Handler = `on${Capitalize<EventName>}`
+// 'onClick' | 'onFocus' | 'onBlur'
+
+type Getter<T extends string> = `get${Capitalize<T>}`
+type Setter<T extends string> = `set${Capitalize<T>}`
+```
+
+## 映射类型
+
+```typescript
+// 将所有属性变为只读
+type Readonly<T> = {
+  readonly [P in keyof T]: T[P]
+}
+
+// 将所有属性变为可选
+type Partial<T> = {
+  [P in keyof T]?: T[P]
+}
+
+// 重映射键名
+type Getters<T> = {
+  [K in keyof T as `get${Capitalize<string & K>}`]: () => T[K]
+}
+```
+
+## 类型守卫
+
+```typescript
+// typeof 守卫
+function padLeft(value: string, padding: string | number) {
+  if (typeof padding === 'number') {
+    return ' '.repeat(padding) + value
+  }
+  return padding + value
+}
+
+// instanceof 守卫
+function logDate(date: Date | string) {
+  if (date instanceof Date) {
+    console.log(date.toISOString())
+  } else {
+    console.log(new Date(date).toISOString())
+  }
+}
+
+// 自定义类型守卫
+interface Fish { swim(): void }
+interface Bird { fly(): void }
+
+function isFish(pet: Fish | Bird): pet is Fish {
+  return (pet as Fish).swim !== undefined
+}
+```
+
+## 函数重载
+
+```typescript
+function reverse(x: string): string
+function reverse(x: number[]): number[]
+function reverse(x: string | number[]): string | number[] {
+  if (typeof x === 'string') {
+    return x.split('').reverse().join('')
+  }
+  return x.slice().reverse()
+}
+```
+
+## 声明合并
+
+```typescript
+// 接口合并
+interface Box {
+  height: number
+  width: number
+}
+
+interface Box {
+  scale: number
+}
+
+// Box 现在有 height, width, scale 三个属性
+
+// 命名空间与类合并
+class Album {
+  label: Album.AlbumLabel
+}
+
+namespace Album {
+  export interface AlbumLabel {
+    name: string
+  }
+}
+```
+
+## 实战：类型安全的事件系统
+
+```typescript
+type EventMap = {
+  login: { userId: string; timestamp: number }
+  logout: { userId: string }
+  purchase: { productId: string; amount: number }
+}
+
+class EventEmitter<T extends Record<string, any>> {
+  private listeners: Partial<{
+    [K in keyof T]: ((data: T[K]) => void)[]
+  }> = {}
+
+  on<K extends keyof T>(event: K, callback: (data: T[K]) => void) {
+    if (!this.listeners[event]) {
+      this.listeners[event] = []
+    }
+    this.listeners[event]!.push(callback)
+  }
+
+  emit<K extends keyof T>(event: K, data: T[K]) {
+    this.listeners[event]?.forEach(cb => cb(data))
+  }
+}
+
+const emitter = new EventEmitter<EventMap>()
+emitter.on('login', ({ userId, timestamp }) => {
+  console.log(`User ${userId} logged in at ${timestamp}`)
+})
+```

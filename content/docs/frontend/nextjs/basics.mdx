@@ -1,0 +1,207 @@
+---
+title: Next.js 基础
+description: Next.js App Router 核心概念与使用
+date: 2024-12-25
+tags: ['Next.js', '前端', 'React']
+---
+
+# Next.js 基础
+
+Next.js 是一个全栈 React 框架，提供服务端渲染、静态生成等功能。
+
+## 创建项目
+
+```bash
+npx create-next-app@latest my-app
+cd my-app
+npm run dev
+```
+
+## App Router 路由
+
+Next.js 13+ 使用基于文件系统的 App Router：
+
+```
+app/
+├── page.tsx          # /
+├── about/
+│   └── page.tsx      # /about
+├── blog/
+│   ├── page.tsx      # /blog
+│   └── [slug]/
+│       └── page.tsx  # /blog/:slug
+└── layout.tsx        # 根布局
+```
+
+## 页面与布局
+
+### 页面 (page.tsx)
+
+```tsx
+// app/page.tsx
+export default function Home() {
+  return <h1>首页</h1>
+}
+
+// app/about/page.tsx
+export default function About() {
+  return <h1>关于我们</h1>
+}
+```
+
+### 布局 (layout.tsx)
+
+```tsx
+// app/layout.tsx
+export default function RootLayout({
+  children,
+}: {
+  children: React.ReactNode
+}) {
+  return (
+    <html lang="zh-CN">
+      <body>
+        <nav>导航栏</nav>
+        <main>{children}</main>
+        <footer>页脚</footer>
+      </body>
+    </html>
+  )
+}
+```
+
+## 服务端组件 vs 客户端组件
+
+### 服务端组件（默认）
+
+```tsx
+// 可以直接访问数据库、文件系统
+async function Posts() {
+  const posts = await db.posts.findMany()
+  return (
+    <ul>
+      {posts.map(post => <li key={post.id}>{post.title}</li>)}
+    </ul>
+  )
+}
+```
+
+### 客户端组件
+
+```tsx
+'use client'
+
+import { useState } from 'react'
+
+export default function Counter() {
+  const [count, setCount] = useState(0)
+  return (
+    <button onClick={() => setCount(count + 1)}>
+      点击了 {count} 次
+    </button>
+  )
+}
+```
+
+## 数据获取
+
+### 服务端获取
+
+```tsx
+// app/posts/page.tsx
+async function getPosts() {
+  const res = await fetch('https://api.example.com/posts', {
+    next: { revalidate: 3600 }  // ISR: 每小时重新验证
+  })
+  return res.json()
+}
+
+export default async function Posts() {
+  const posts = await getPosts()
+  return <PostList posts={posts} />
+}
+```
+
+### 动态路由参数
+
+```tsx
+// app/blog/[slug]/page.tsx
+export default async function Post({
+  params,
+}: {
+  params: Promise<{ slug: string }>
+}) {
+  const { slug } = await params
+  const post = await getPost(slug)
+  return <article>{post.content}</article>
+}
+
+// 生成静态路径
+export async function generateStaticParams() {
+  const posts = await getPosts()
+  return posts.map((post) => ({ slug: post.slug }))
+}
+```
+
+## Metadata
+
+```tsx
+// 静态 metadata
+export const metadata = {
+  title: '我的网站',
+  description: '网站描述',
+}
+
+// 动态 metadata
+export async function generateMetadata({ params }) {
+  const post = await getPost(params.slug)
+  return {
+    title: post.title,
+    description: post.excerpt,
+  }
+}
+```
+
+## Server Actions
+
+```tsx
+// app/actions.ts
+'use server'
+
+export async function createPost(formData: FormData) {
+  const title = formData.get('title')
+  await db.posts.create({ data: { title } })
+  revalidatePath('/posts')
+}
+
+// 在组件中使用
+export default function NewPost() {
+  return (
+    <form action={createPost}>
+      <input name="title" />
+      <button type="submit">创建</button>
+    </form>
+  )
+}
+```
+
+## 中间件
+
+```tsx
+// middleware.ts
+import { NextResponse } from 'next/server'
+import type { NextRequest } from 'next/server'
+
+export function middleware(request: NextRequest) {
+  // 检查认证
+  const token = request.cookies.get('token')
+  if (!token && request.nextUrl.pathname.startsWith('/dashboard')) {
+    return NextResponse.redirect(new URL('/login', request.url))
+  }
+  return NextResponse.next()
+}
+
+export const config = {
+  matcher: ['/dashboard/:path*'],
+}
+```

@@ -1,0 +1,495 @@
+---
+title: 企业级 React Native 模板仓库设计
+description: 分享如何设计一个模块化的 Expo 项目模板，包含 Redux、Axios、国际化等常用功能的最佳实践封装
+date: 2024-12-28
+tags: ['react-native', 'expo', 'template', '模块化', '最佳实践']
+---
+
+# 企业级 React Native 模板仓库设计
+
+在[上一篇文章](/docs/create-rn-app)中，我分享了如何设计一个 React Native 脚手架。这篇文章聚焦于模板仓库 `expo-template-rn` 的设计，讲讲每个功能模块的封装思路和最佳实践。
+
+## 设计理念
+
+模板仓库的核心目标是：
+
+- **开箱即用**：复制过去就能直接用，不需要额外配置
+- **最佳实践**：每个模块都是经过验证的企业级方案
+- **独立解耦**：模块之间互不依赖，可以按需选择
+
+## 模块总览
+
+```
+features/
+├── feature-redux/        # 状态管理
+├── feature-axios/        # HTTP 请求
+├── feature-i18n/         # 国际化
+├── feature-form/         # 表单验证
+├── feature-toast/        # 消息提示
+├── feature-nativewind/   # UI 样式
+├── feature-lint/         # 代码规范
+└── feature-env/          # 环境变量
+```
+
+## feature-redux：状态管理
+
+### 技术选型
+
+Redux Toolkit + redux-persist + AsyncStorage
+
+为什么选 Redux 而不是 Zustand？
+
+- 企业项目通常需要 DevTools 调试
+- redux-persist 的持久化方案更成熟
+- 团队协作时，Redux 的规范性更强
+
+### 目录结构
+
+```
+feature-redux/
+├── index.ts          # store 配置 + 导出
+├── hooks.ts          # 类型安全的 hooks
+└── slices/
+    ├── rootReducer.ts
+    └── auth/
+        ├── slice.ts
+        └── index.ts
+```
+
+### 核心实现
+
+```typescript
+// index.ts
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import { configureStore } from '@reduxjs/toolkit';
+import { persistReducer, persistStore } from 'redux-persist';
+import rootReducer from './slices/rootReducer';
+
+const persistConfig = {
+  key: 'root',
+  storage: AsyncStorage,
+  whitelist: ['auth'], // 只持久化 auth
+};
+
+const persistedReducer = persistReducer(persistConfig, rootReducer);
+
+export const store = configureStore({
+  reducer: persistedReducer,
+  middleware: (getDefaultMiddleware) =>
+    getDefaultMiddleware({
+      serializableCheck: false, // redux-persist 需要
+    }),
+});
+
+export const persistor = persistStore(store);
+```
+
+### 使用方式
+
+```typescript
+// 在组件中使用
+import { useAppSelector, useAppDispatch, setToken } from '@/store';
+
+function LoginScreen() {
+  const dispatch = useAppDispatch();
+  const token = useAppSelector((state) => state.auth.token);
+  
+  const handleLogin = () => {
+    dispatch(setToken('xxx'));
+  };
+}
+```
+
+## feature-axios：HTTP 请求
+
+### 设计要点
+
+1. **统一拦截器**：自动注入 token、统一错误处理
+2. **开发日志**：开发环境自动打印请求/响应
+3. **请求取消**：支持组件卸载时取消请求
+
+### 目录结构
+
+```
+feature-axios/
+├── index.ts          # 统一导出
+├── request.ts        # axios 实例 + 拦截器
+├── hooks/
+│   └── useRequest.ts # 自动取消请求的 hook
+└── services/
+    ├── auth.service.ts
+    └── user.service.ts
+```
+
+### 核心实现
+
+```typescript
+// request.ts
+const instance = axios.create({
+  baseURL: process.env.EXPO_PUBLIC_API_URL,
+  timeout: 10000,
+});
+
+// 请求拦截器 - 自动注入 token
+instance.interceptors.request.use((config) => {
+  const token = getToken();
+  if (token) {
+    config.headers.Authorization = `Bearer ${token}`;
+  }
+  
+  // 开发环境打印日志
+  if (__DEV__) {
+    console.log(`🚀 [${config.method?.toUpperCase()}] ${config.url}`);
+  }
+  
+  return config;
+});
+
+// 响应拦截器 - 统一错误处理
+instance.interceptors.response.use(
+  (response) => response.data,
+  (error) => {
+    if (error.response?.status === 401) {
+      // 跳转登录
+    }
+    return Promise.reject(error);
+  }
+);
+```
+
+### Service 层设计
+
+```typescript
+// services/user.service.ts
+import { request } from '../request';
+
+export interface User {
+  id: string;
+  name: string;
+  email: string;
+}
+
+export const userService = {
+  getProfile: () => request.get<User>('/user/profile'),
+  updateProfile: (data: Partial<User>) => request.put<User>('/user/profile', data),
+};
+```
+
+## feature-i18n：国际化
+
+### 技术选型
+
+i18next + react-i18next
+
+这是 React 生态最流行的国际化方案，支持：
+
+- 命名空间
+- 插值
+- 复数处理
+- 日期/数字格式化
+
+### 目录结构
+
+```
+feature-i18n/
+├── index.ts          # i18n 配置
+└── locales/
+    ├── zh.ts         # 中文
+    └── en.ts         # 英文
+```
+
+### 核心实现
+
+```typescript
+// index.ts
+import i18n from 'i18next';
+import { initReactI18next } from 'react-i18next';
+
+export const languages = {
+  zh: { name: '中文', translation: zh },
+  en: { name: 'English', translation: en },
+};
+
+i18n.use(initReactI18next).init({
+  lng: 'zh',
+  fallbackLng: 'en',
+  resources: {
+    zh: { translation: zh },
+    en: { translation: en },
+  },
+});
+
+// 切换语言
+export const changeLanguage = (lng: keyof typeof languages) => {
+  i18n.changeLanguage(lng);
+};
+```
+
+### 使用方式
+
+```typescript
+import { useTranslation } from 'react-i18next';
+import { changeLanguage } from '@/lib/i18n';
+
+function SettingsScreen() {
+  const { t } = useTranslation();
+  
+  return (
+    <View>
+      <Text>{t('settings.title')}</Text>
+      <Button onPress={() => changeLanguage('en')}>English</Button>
+    </View>
+  );
+}
+```
+
+## feature-form：表单验证
+
+### 技术选型
+
+react-hook-form + zod
+
+为什么选这个组合？
+
+- **react-hook-form**：性能好，不会每次输入都重渲染
+- **zod**：TypeScript 优先，类型推导强大
+
+### 目录结构
+
+```
+feature-form/
+├── index.ts              # 统一导出
+├── schemas/
+│   └── index.ts          # 常用验证规则
+├── components/
+│   └── FormInput.tsx     # 封装的表单输入组件
+└── examples/
+    └── LoginForm.tsx     # 示例
+```
+
+### 核心实现
+
+```typescript
+// index.ts - 统一导出，简化使用
+export { useForm, Controller, FormProvider } from 'react-hook-form';
+export { zodResolver } from '@hookform/resolvers/zod';
+export { z } from 'zod';
+export { FormInput } from './components';
+export * as schemas from './schemas';
+```
+
+```typescript
+// schemas/index.ts - 常用验证规则
+import { z } from 'zod';
+
+export const email = z.string().email('邮箱格式不正确');
+export const password = z.string().min(6, '密码至少6位');
+export const phone = z.string().regex(/^1[3-9]\d{9}$/, '手机号格式不正确');
+```
+
+### 使用方式
+
+```typescript
+import { useForm, zodResolver, z, FormInput } from '@/lib/form';
+
+const schema = z.object({
+  email: z.string().email(),
+  password: z.string().min(6),
+});
+
+function LoginForm() {
+  const { control, handleSubmit } = useForm({
+    resolver: zodResolver(schema),
+  });
+  
+  return (
+    <View>
+      <FormInput control={control} name="email" placeholder="邮箱" />
+      <FormInput control={control} name="password" placeholder="密码" secureTextEntry />
+      <Button onPress={handleSubmit(onSubmit)}>登录</Button>
+    </View>
+  );
+}
+```
+
+## feature-nativewind：UI 样式
+
+### 技术选型
+
+NativeWind v5 + clsx + tailwind-merge + class-variance-authority
+
+这套组合提供：
+
+- **NativeWind**：在 RN 中使用 Tailwind 语法
+- **clsx**：条件类名
+- **tailwind-merge**：合并冲突的类名
+- **cva**：组件变体管理
+
+### 目录结构
+
+```
+feature-nativewind/
+├── global.css            # Tailwind 入口
+├── metro.config.js       # Metro 配置
+├── postcss.config.mjs    # PostCSS 配置
+├── nativewind-env.d.ts   # 类型声明
+├── components/
+│   └── ui/
+│       └── Button.tsx    # 示例组件
+└── utils/
+    └── cn.ts             # 类名合并工具
+```
+
+### cn 工具函数
+
+```typescript
+// utils/cn.ts
+import { clsx, type ClassValue } from 'clsx';
+import { twMerge } from 'tailwind-merge';
+
+export function cn(...inputs: ClassValue[]) {
+  return twMerge(clsx(inputs));
+}
+```
+
+### 使用 cva 创建组件变体
+
+```typescript
+// components/ui/Button.tsx
+import { cva, type VariantProps } from 'class-variance-authority';
+import { cn } from '../utils/cn';
+
+const buttonVariants = cva(
+  'flex items-center justify-center rounded-lg',
+  {
+    variants: {
+      variant: {
+        primary: 'bg-blue-500',
+        secondary: 'bg-gray-500',
+        outline: 'border border-gray-300',
+      },
+      size: {
+        sm: 'h-8 px-3',
+        md: 'h-10 px-4',
+        lg: 'h-12 px-6',
+      },
+    },
+    defaultVariants: {
+      variant: 'primary',
+      size: 'md',
+    },
+  }
+);
+
+interface ButtonProps extends VariantProps<typeof buttonVariants> {
+  className?: string;
+}
+
+export function Button({ variant, size, className, ...props }: ButtonProps) {
+  return (
+    <Pressable className={cn(buttonVariants({ variant, size }), className)} {...props} />
+  );
+}
+```
+
+## feature-toast：消息提示
+
+### 技术选型
+
+react-native-toast-message
+
+简单易用，支持自定义样式。
+
+### 使用方式
+
+```typescript
+import Toast from 'react-native-toast-message';
+
+// 显示成功提示
+Toast.show({
+  type: 'success',
+  text1: '操作成功',
+});
+
+// 显示错误提示
+Toast.show({
+  type: 'error',
+  text1: '操作失败',
+  text2: '请稍后重试',
+});
+```
+
+## feature-lint：代码规范
+
+### 包含内容
+
+- **Prettier**：代码格式化
+- **Husky**：Git hooks
+- **lint-staged**：只检查暂存文件
+
+### 配置文件
+
+```javascript
+// .lintstagedrc.js
+module.exports = {
+  '*.{js,jsx,ts,tsx}': ['prettier --write'],
+  '*.{json,md}': ['prettier --write'],
+};
+```
+
+```json
+// .prettierrc
+{
+  "semi": true,
+  "singleQuote": true,
+  "tabWidth": 2,
+  "trailingComma": "es5",
+  "printWidth": 100
+}
+```
+
+## feature-env：环境变量
+
+### 配置示例
+
+```bash
+# .env.example
+EXPO_PUBLIC_API_URL=https://api.example.com
+EXPO_PUBLIC_API_TIMEOUT=10000
+```
+
+Expo 要求环境变量以 `EXPO_PUBLIC_` 开头才能在客户端访问。
+
+## 模块间协作
+
+虽然每个模块独立，但它们可以协作：
+
+```
+┌─────────────┐     token     ┌─────────────┐
+│   Redux     │ ───────────> │    Axios    │
+│  (auth)     │              │ (拦截器注入) │
+└─────────────┘              └─────────────┘
+                                    │
+                                    │ 错误提示
+                                    ▼
+                             ┌─────────────┐
+                             │    Toast    │
+                             └─────────────┘
+```
+
+例如：Axios 拦截器从 Redux 获取 token，请求失败时通过 Toast 显示错误。
+
+## 总结
+
+设计模板仓库的关键点：
+
+1. **模块化**：每个功能独立成 feature，可按需选择
+2. **最佳实践**：封装经过验证的企业级方案
+3. **开箱即用**：复制即可使用，减少配置成本
+4. **类型安全**：全面使用 TypeScript，提供完整类型
+
+## 相关链接
+
+- [GitHub - expo-template-rn](https://github.com/vast-universe/expo-template-rn)
+- [GitHub - create-rn-app](https://github.com/vast-universe/create-rn-app)
+- [上一篇：从零设计一个企业级 React Native 脚手架](/docs/create-rn-app)

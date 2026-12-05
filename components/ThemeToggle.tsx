@@ -1,35 +1,15 @@
 'use client'
 
+import { useTheme } from 'next-themes'
 import { useEffect, useState } from 'react'
 
 export default function ThemeToggle() {
   const [mounted, setMounted] = useState(false)
+  const { theme, setTheme } = useTheme()
 
   useEffect(() => {
     setMounted(true)
-    const stored = localStorage.getItem('theme')
-    if (stored === 'dark' || stored === 'light') {
-      document.documentElement.classList.remove('light', 'dark')
-      document.documentElement.classList.add(stored)
-    } else if (window.matchMedia('(prefers-color-scheme: dark)').matches) {
-      document.documentElement.classList.add('dark')
-    } else {
-      document.documentElement.classList.add('light')
-    }
   }, [])
-
-  const toggleTheme = () => {
-    const isLight = document.documentElement.classList.contains('light')
-    if (isLight) {
-      document.documentElement.classList.remove('light')
-      document.documentElement.classList.add('dark')
-      localStorage.setItem('theme', 'dark')
-    } else {
-      document.documentElement.classList.remove('dark')
-      document.documentElement.classList.add('light')
-      localStorage.setItem('theme', 'light')
-    }
-  }
 
   if (!mounted) {
     return (
@@ -37,6 +17,10 @@ export default function ThemeToggle() {
         <div className="h-6 w-6" />
       </button>
     )
+  }
+
+  const toggleTheme = () => {
+    setTheme(theme === 'dark' ? 'light' : 'dark')
   }
 
   return (

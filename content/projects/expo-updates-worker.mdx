@@ -1,0 +1,276 @@
+---
+title: '使用 Cloudflare Worker + R2 搭建免费的 Expo OTA 更新服务'
+date: '2024-12-28'
+description: '告别 EAS Update，用 Cloudflare 边缘计算搭建自己的 Expo 热更新服务，全球加速、几乎零成本'
+tags: ['Expo', 'React Native', 'Cloudflare', 'OTA', '热更新']
+---
+
+## 前言
+
+如果你在用 Expo 开发 React Native 应用，一定知道 OTA（Over-The-Air）热更新有多香——不用重新发版，JS 代码直接推送到用户手机。
+
+Expo 官方提供了 EAS Update 服务，但：
+
+- 💰 免费额度有限，商业项目成本不低
+- 🔒 数据存在第三方，部分企业有合规顾虑
+- 🌏 服务器在海外，国内访问速度一般
+
+所以我搞了个开源方案：**用 Cloudflare Worker + R2 自建更新服务**。
+
+## 为什么选 Cloudflare？
+
+| 特性 | 说明 |
+|------|------|
+| **全球边缘** | 300+ 节点，国内外都快 |
+| **免费额度大** | Worker 每天 10 万次请求免费 |
+| **R2 免出口流量** | 下载不收钱，只收存储费（$0.015/GB/月） |
+| **零运维** | 不用管服务器，部署即上线 |
+
+算笔账：一个中等规模 App，每天 1 万次更新检查，每月存储 1GB 更新包，**成本约 $0.015**，几乎可以忽略。
+
+## 架构设计
+
+```
+┌─────────────┐     GET /api/manifest     ┌─────────────────┐
+│   Expo App  │ ────────────────────────▶ │ Cloudflare Edge │
+│  (iOS/Android)                          │    (Worker)     │
+└─────────────┘                           └────────┬────────┘
+       │                                           │
+       │ GET /api/assets                           │ 读取
+       │                                           ▼
+       │                                  ┌─────────────────┐
+       └─────────────────────────────────▶│   Cloudflare R2 │
+                                          │   (对象存储)     │
+                                          └─────────────────┘
+```
+
+**工作流程：**
+
+1. App 启动时请求 `/api/manifest` 获取更新清单
+2. Worker 从 R2 读取最新版本信息，返回 manifest
+3. App 对比版本，如有更新则下载 assets
+4. 下载完成后加载新版本
+
+## 快速开始
+
+### 1. 克隆项目
+
+```bash
+git clone https://github.com/your-username/expo-updates-worker.git
+cd expo-updates-worker
+npm install
+```
+
+### 2. 配置 Cloudflare
+
+编辑 `wrangler.toml`：
+
+```toml
+name = "expo-updates-worker"
+main = "src/index.ts"
+account_id = "你的账户ID"  # 在 CF Dashboard 右侧找
+
+[[r2_buckets]]
+binding = "UPDATES_BUCKET"
+bucket_name = "my-app-updates"  # 自定义名称
+```
+
+### 3. 创建 R2 存储桶
+
+```bash
+wrangler r2 bucket create my-app-updates
+```
+
+### 4. 部署
+
+```bash
+wrangler deploy
+```
+
+部署成功后会得到一个 URL，类似 `https://expo-updates-worker.xxx.workers.dev`。
+
+## 发布更新
+
+### 导出 Expo 项目
+
+```bash
+cd your-expo-app
+npx expo export
+```
+
+这会在 `dist/` 目录生成更新包。
+
+### 上传到 R2
+
+```bash
+cd expo-updates-worker
+node scripts/upload-to-r2.mjs \
+  --dist ../your-expo-app/dist \
+  --bucket my-app-updates \
+  --app-json ../your-expo-app/app.json
+```
+
+上传脚本会：
+- 遍历 dist 目录上传所有文件
+- 预计算资源 hash（提升运行时性能）
+- 生成 `manifest-cache.json`
+- 提取 changelog（如果有）
+
+## 客户端配置
+
+修改 Expo 项目的 `app.json`：
+
+```json
+{
+  "expo": {
+    "name": "MyApp",
+    "runtimeVersion": "1.0.0",
+    "updates": {
+      "url": "https://expo-updates-worker.xxx.workers.dev/api/manifest",
+      "enabled": true,
+      "fallbackToCacheTimeout": 30000
+    }
+  }
+}
+```
+
+重新构建 App 后，就会从你的 Worker 拉取更新了。
+
+## 代码签名（推荐）
+
+生产环境建议开启代码签名，防止更新包被篡改。
+
+### 生成密钥
+
+```bash
+# 生成私钥（服务端用）
+openssl genrsa -out private-key.pem 2048
+
+# 生成证书（客户端用）
+openssl req -x509 -new -key private-key.pem \
+  -out certificate.pem -days 3650 -subj "/CN=my-app"
+```
+
+### 配置服务端
+
+```bash
+wrangler secret put PRIVATE_KEY
+# 粘贴 private-key.pem 的完整内容
+```
+
+### 配置客户端
+
+```json
+{
+  "expo": {
+    "updates": {
+      "url": "https://your-worker.workers.dev/api/manifest",
+      "codeSigningCertificate": "./code-signing/certificate.pem",
+      "codeSigningMetadata": {
+        "keyid": "main",
+        "alg": "rsa-v1_5-sha256"
+      }
+    }
+  }
+}
+```
+
+把 `certificate.pem` 放到项目的 `code-signing/` 目录，重新构建即可。
+
+## 高级功能
+
+### Changelog 支持
+
+创建 `CHANGELOG.json`：
+
+```json
+{
+  "1.0.0": {
+    "notes": "🐛 修复了登录闪退问题",
+    "required": false
+  },
+  "1.1.0": {
+    "notes": "✨ 新增深色模式",
+    "required": true
+  }
+}
+```
+
+上传时会自动提取，客户端可以这样获取：
+
+```typescript
+import * as Updates from 'expo-updates';
+
+const manifest = Updates.manifest;
+const releaseNotes = manifest?.extra?.releaseNotes;
+
+if (releaseNotes?.required) {
+  // 强制更新提示
+}
+```
+
+### 回滚
+
+如果新版本有问题，可以快速回滚：
+
+```bash
+# 创建回滚标记
+wrangler r2 object put my-app-updates/updates/1.0.0/1234567890/rollback \
+  --file /dev/null --remote
+```
+
+客户端下次检查更新时会收到回滚指令，自动恢复到内置版本。
+
+### 本地开发
+
+```bash
+# 启动本地 Worker
+wrangler dev
+
+# 上传到本地环境
+node scripts/upload-to-r2.mjs \
+  --dist ../your-app/dist \
+  --bucket my-app-updates \
+  --local
+```
+
+## 性能优化
+
+### 预计算 Hash
+
+上传脚本会生成 `manifest-cache.json`，包含所有资源的预计算 hash。这样 Worker 处理请求时不需要实时计算，大幅提升响应速度。
+
+### 资源缓存
+
+Assets 接口返回 `immutable` 缓存头：
+
+```
+Cache-Control: public, max-age=31536000, immutable
+```
+
+资源文件是内容寻址的（文件名包含 hash），可以被 CDN 永久缓存。
+
+## 与 EAS Update 对比
+
+| 特性 | EAS Update | 本方案 |
+|------|------------|--------|
+| 成本 | 按量付费 | 几乎免费 |
+| 部署 | 托管服务 | 自建 |
+| 速度 | 海外服务器 | 全球边缘 |
+| 数据 | 第三方托管 | 完全自控 |
+| 功能 | 完整（分支、回滚等） | 基础功能 |
+| 维护 | 零维护 | 需要自己维护 |
+
+**适合场景：**
+- 对成本敏感的项目
+- 有数据合规要求的企业
+- 需要国内加速的应用
+- 想要完全掌控更新流程
+
+## 总结
+
+这个方案用 Cloudflare 的免费额度就能跑起来，适合中小项目。代码完全开源，欢迎 Star 和 PR。
+
+**项目地址：** [GitHub - expo-updates-worker](https://github.com/your-username/expo-updates-worker)
+
+有问题欢迎在评论区交流 👇

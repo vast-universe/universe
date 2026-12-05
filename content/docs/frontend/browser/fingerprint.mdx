@@ -1,0 +1,952 @@
+---
+title: 浏览器指纹技术
+description: 浏览器指纹采集、生成与防护的深度解析
+date: 2025-01-03
+tags: ['浏览器', '安全', '前端']
+---
+
+# 浏览器指纹技术
+
+浏览器指纹（Browser Fingerprinting）是一种无需 Cookie 即可识别用户的技术。
+
+## 基本原理
+
+浏览器指纹通过收集浏览器和设备的各种特征，生成唯一标识符：
+
+```
+┌─────────────────────────────────────────┐
+│           浏览器指纹组成                  │
+├─────────────────────────────────────────┤
+│  User-Agent    │  屏幕分辨率  │  时区     │
+│  语言设置      │  已安装插件  │  字体列表  │
+│  Canvas 指纹   │  WebGL 指纹  │  音频指纹  │
+│  硬件并发数    │  设备内存    │  触摸支持  │
+└─────────────────────────────────────────┘
+                    │
+                    ▼
+            Hash → 唯一指纹 ID
+```
+
+## 指纹采集技术
+
+### 1. 基础信息采集
+
+```javascript
+class BasicFingerprint {
+  collect() {
+    return {
+      // User-Agent
+      userAgent: navigator.userAgent,
+
+      // 平台信息
+      platform: navigator.platform,
+
+      // 语言
+      language: navigator.language,
+      languages: navigator.languages?.join(','),
+
+      // 屏幕信息
+      screenWidth: screen.width,
+      screenHeight: screen.height,
+      screenColorDepth: screen.colorDepth,
+      screenPixelRatio: window.devicePixelRatio,
+
+      // 可用屏幕区域（排除任务栏等）
+      availWidth: screen.availWidth,
+      availHeight: screen.availHeight,
+
+      // 时区
+      timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+      timezoneOffset: new Date().getTimezoneOffset(),
+
+      // 硬件信息
+      hardwareConcurrency: navigator.hardwareConcurrency,
+      deviceMemory: navigator.deviceMemory,
+      maxTouchPoints: navigator.maxTouchPoints,
+
+      // 连接信息
+      connectionType: navigator.connection?.effectiveType,
+
+      // Cookie 和存储支持
+      cookieEnabled: navigator.cookieEnabled,
+      localStorage: !!window.localStorage,
+      sessionStorage: !!window.sessionStorage,
+      indexedDB: !!window.indexedDB,
+
+      // Do Not Track
+      doNotTrack: navigator.doNotTrack,
+    }
+  }
+}
+```
+
+### 2. Canvas 指纹
+
+Canvas 指纹利用不同设备渲染图形的细微差异：
+
+```javascript
+class CanvasFingerprint {
+  generate() {
+    const canvas = document.createElement('canvas')
+    const ctx = canvas.getContext('2d')
+    canvas.width = 280
+    canvas.height = 60
+
+    // 绘制背景
+    ctx.fillStyle = '#f0f0f0'
+    ctx.fillRect(0, 0, canvas.width, canvas.height)
+
+    // 绘制文本（不同字体渲染会有差异）
+    ctx.font = '18px Arial'
+    ctx.fillStyle = '#000000'
+    ctx.fillText('Browser Fingerprint 🔒', 10, 25)
+
+    // 绘制彩色文本
+    ctx.font = '14px "Times New Roman"'
+    ctx.fillStyle = '#ff0000'
+    ctx.fillText('Canvas fingerprinting test', 10, 45)
+
+    // 绘制图形
+    ctx.beginPath()
+    ctx.arc(240, 30, 20, 0, Math.PI * 2)
+    ctx.fillStyle = 'rgba(0, 128, 255, 0.5)'
+    ctx.fill()
+
+    // 绘制渐变
+    const gradient = ctx.createLinearGradient(0, 0, 100, 0)
+    gradient.addColorStop(0, '#ff0000')
+    gradient.addColorStop(1, '#0000ff')
+    ctx.fillStyle = gradient
+    ctx.fillRect(150, 40, 50, 15)
+
+    // 获取图像数据
+    return canvas.toDataURL()
+  }
+
+  // 生成哈希
+  async hash() {
+    const dataUrl = this.generate()
+    const encoder = new TextEncoder()
+    const data = encoder.encode(dataUrl)
+    const hashBuffer = await crypto.subtle.digest('SHA-256', data)
+    const hashArray = Array.from(new Uint8Array(hashBuffer))
+    return hashArray.map(b => b.toString(16).padStart(2, '0')).join('')
+  }
+}
+```
+
+### 3. WebGL 指纹
+
+WebGL 指纹基于 GPU 渲染差异：
+
+```javascript
+class WebGLFingerprint {
+  collect() {
+    const canvas = document.createElement('canvas')
+    const gl = canvas.getContext('webgl') || canvas.getContext('experimental-webgl')
+
+    if (!gl) return null
+
+    const result = {
+      // 渲染器信息
+      vendor: gl.getParameter(gl.VENDOR),
+      renderer: gl.getParameter(gl.RENDERER),
+
+      // 扩展信息
+      extensions: gl.getSupportedExtensions()?.join(','),
+
+      // 着色器精度
+      vertexShaderPrecision: this.getShaderPrecision(gl, gl.VERTEX_SHADER),
+      fragmentShaderPrecision: this.getShaderPrecision(gl, gl.FRAGMENT_SHADER),
+
+      // 最大值参数
+      maxTextureSize: gl.getParameter(gl.MAX_TEXTURE_SIZE),
+      maxViewportDims: gl.getParameter(gl.MAX_VIEWPORT_DIMS)?.join(','),
+      maxRenderbufferSize: gl.getParameter(gl.MAX_RENDERBUFFER_SIZE),
+      maxVertexAttribs: gl.getParameter(gl.MAX_VERTEX_ATTRIBS),
+      maxVertexUniformVectors: gl.getParameter(gl.MAX_VERTEX_UNIFORM_VECTORS),
+      maxFragmentUniformVectors: gl.getParameter(gl.MAX_FRAGMENT_UNIFORM_VECTORS),
+      maxVaryingVectors: gl.getParameter(gl.MAX_VARYING_VECTORS),
+    }
+
+    // 获取未屏蔽的渲染器信息
+    const debugInfo = gl.getExtension('WEBGL_debug_renderer_info')
+    if (debugInfo) {
+      result.unmaskedVendor = gl.getParameter(debugInfo.UNMASKED_VENDOR_WEBGL)
+      result.unmaskedRenderer = gl.getParameter(debugInfo.UNMASKED_RENDERER_WEBGL)
+    }
+
+    return result
+  }
+
+  getShaderPrecision(gl, shaderType) {
+    const precisions = ['LOW_FLOAT', 'MEDIUM_FLOAT', 'HIGH_FLOAT', 'LOW_INT', 'MEDIUM_INT', 'HIGH_INT']
+    return precisions.map(p => {
+      const format = gl.getShaderPrecisionFormat(shaderType, gl[p])
+      return `${p}:${format?.precision || 0}`
+    }).join(',')
+  }
+
+  // WebGL 渲染指纹
+  renderFingerprint() {
+    const canvas = document.createElement('canvas')
+    canvas.width = 256
+    canvas.height = 128
+    const gl = canvas.getContext('webgl')
+
+    if (!gl) return null
+
+    // 创建着色器程序
+    const vertexShader = gl.createShader(gl.VERTEX_SHADER)
+    gl.shaderSource(vertexShader, `
+      attribute vec2 position;
+      varying vec2 vUv;
+      void main() {
+        vUv = position * 0.5 + 0.5;
+        gl_Position = vec4(position, 0.0, 1.0);
+      }
+    `)
+    gl.compileShader(vertexShader)
+
+    const fragmentShader = gl.createShader(gl.FRAGMENT_SHADER)
+    gl.shaderSource(fragmentShader, `
+      precision mediump float;
+      varying vec2 vUv;
+      void main() {
+        gl_FragColor = vec4(vUv.x, vUv.y, sin(vUv.x * 10.0) * 0.5 + 0.5, 1.0);
+      }
+    `)
+    gl.compileShader(fragmentShader)
+
+    const program = gl.createProgram()
+    gl.attachShader(program, vertexShader)
+    gl.attachShader(program, fragmentShader)
+    gl.linkProgram(program)
+    gl.useProgram(program)
+
+    // 创建顶点缓冲
+    const buffer = gl.createBuffer()
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffer)
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([
+      -1, -1, 1, -1, -1, 1,
+      -1, 1, 1, -1, 1, 1
+    ]), gl.STATIC_DRAW)
+
+    const position = gl.getAttribLocation(program, 'position')
+    gl.enableVertexAttribArray(position)
+    gl.vertexAttribPointer(position, 2, gl.FLOAT, false, 0, 0)
+
+    // 渲染
+    gl.drawArrays(gl.TRIANGLES, 0, 6)
+
+    return canvas.toDataURL()
+  }
+}
+```
+
+### 4. 音频指纹
+
+利用 AudioContext 的处理差异：
+
+```javascript
+class AudioFingerprint {
+  async generate() {
+    try {
+      const audioContext = new (window.AudioContext || window.webkitAudioContext)()
+      const oscillator = audioContext.createOscillator()
+      const analyser = audioContext.createAnalyser()
+      const gain = audioContext.createGain()
+      const compressor = audioContext.createDynamicsCompressor()
+
+      // 设置参数
+      oscillator.type = 'triangle'
+      oscillator.frequency.setValueAtTime(10000, audioContext.currentTime)
+
+      compressor.threshold.setValueAtTime(-50, audioContext.currentTime)
+      compressor.knee.setValueAtTime(40, audioContext.currentTime)
+      compressor.ratio.setValueAtTime(12, audioContext.currentTime)
+      compressor.attack.setValueAtTime(0, audioContext.currentTime)
+      compressor.release.setValueAtTime(0.25, audioContext.currentTime)
+
+      gain.gain.setValueAtTime(0, audioContext.currentTime)
+
+      // 连接节点
+      oscillator.connect(compressor)
+      compressor.connect(analyser)
+      analyser.connect(gain)
+      gain.connect(audioContext.destination)
+
+      oscillator.start(0)
+
+      // 等待处理
+      await new Promise(resolve => setTimeout(resolve, 100))
+
+      // 获取频率数据
+      const frequencyData = new Float32Array(analyser.frequencyBinCount)
+      analyser.getFloatFrequencyData(frequencyData)
+
+      oscillator.stop()
+      await audioContext.close()
+
+      // 计算指纹值
+      let sum = 0
+      for (let i = 0; i < frequencyData.length; i++) {
+        sum += Math.abs(frequencyData[i])
+      }
+
+      return sum.toString()
+    } catch (e) {
+      return null
+    }
+  }
+}
+```
+
+### 5. 字体指纹
+
+检测系统安装的字体：
+
+```javascript
+class FontFingerprint {
+  constructor() {
+    // 常见字体列表
+    this.fontList = [
+      'Arial', 'Arial Black', 'Arial Narrow', 'Calibri', 'Cambria',
+      'Comic Sans MS', 'Consolas', 'Courier', 'Courier New',
+      'Georgia', 'Helvetica', 'Impact', 'Lucida Console',
+      'Lucida Sans Unicode', 'Microsoft Sans Serif', 'Monaco',
+      'Palatino Linotype', 'Segoe UI', 'Tahoma', 'Times',
+      'Times New Roman', 'Trebuchet MS', 'Verdana',
+      // 中文字体
+      'SimHei', 'SimSun', 'Microsoft YaHei', 'PingFang SC',
+      'Hiragino Sans GB', 'WenQuanYi Micro Hei',
+    ]
+
+    this.baseFonts = ['monospace', 'sans-serif', 'serif']
+    this.testString = 'mmmmmmmmmmlli'
+    this.testSize = '72px'
+  }
+
+  detect() {
+    const canvas = document.createElement('canvas')
+    const ctx = canvas.getContext('2d')
+
+    // 获取基准字体宽度
+    const getWidth = (fontFamily) => {
+      ctx.font = `${this.testSize} ${fontFamily}`
+      return ctx.measureText(this.testString).width
+    }
+
+    // 基准宽度
+    const baseWidths = {}
+    this.baseFonts.forEach(font => {
+      baseWidths[font] = getWidth(font)
+    })
+
+    // 检测字体
+    const detectedFonts = this.fontList.filter(font => {
+      return this.baseFonts.some(baseFont => {
+        const width = getWidth(`"${font}", ${baseFont}`)
+        return width !== baseWidths[baseFont]
+      })
+    })
+
+    return detectedFonts
+  }
+
+  // 使用 CSS Font Loading API（更准确）
+  async detectWithFontFace() {
+    if (!document.fonts) return this.detect()
+
+    const detected = []
+
+    for (const font of this.fontList) {
+      try {
+        await document.fonts.load(`12px "${font}"`)
+        if (document.fonts.check(`12px "${font}"`)) {
+          detected.push(font)
+        }
+      } catch (e) {
+        // 字体不存在
+      }
+    }
+
+    return detected
+  }
+}
+```
+
+### 6. 协议探测指纹（Protocol Handler Probing）
+
+通过探测用户系统上注册了哪些自定义协议，可以推断出安装了哪些应用程序，形成独特的"已安装应用指纹"。
+
+#### 原理
+
+```
+用户 A 安装了: VS Code, Slack, Zoom, Spotify
+  → 协议指纹: [vscode✓, slack✓, zoom✓, spotify✓, telegram✗, discord✗]
+
+用户 B 安装了: Telegram, Discord, Zoom
+  → 协议指纹: [vscode✗, slack✗, zoom✓, spotify✗, telegram✓, discord✓]
+
+探测 30+ 个协议 → 组合数极大 → 高唯一性指纹
+```
+
+#### 实现方式
+
+核心思路：尝试打开一个协议 URL，根据浏览器的响应行为判断该协议是否已注册。
+
+```javascript
+class ProtocolFingerprint {
+  constructor() {
+    // 常见应用的协议列表
+    this.protocols = [
+      // 开发工具
+      { name: 'VS Code', scheme: 'vscode' },
+      { name: 'Sublime Text', scheme: 'subl' },
+      { name: 'IntelliJ IDEA', scheme: 'jetbrains' },
+      { name: 'GitHub Desktop', scheme: 'x-github-client' },
+
+      // 通讯工具
+      { name: 'Slack', scheme: 'slack' },
+      { name: 'Discord', scheme: 'discord' },
+      { name: 'Telegram', scheme: 'tg' },
+      { name: 'Skype', scheme: 'skype' },
+      { name: 'WhatsApp', scheme: 'whatsapp' },
+      { name: 'WeChat', scheme: 'weixin' },
+
+      // 会议工具
+      { name: 'Zoom', scheme: 'zoommtg' },
+      { name: 'Teams', scheme: 'msteams' },
+
+      // 媒体工具
+      { name: 'Spotify', scheme: 'spotify' },
+      { name: 'Steam', scheme: 'steam' },
+      { name: 'iTunes', scheme: 'itms' },
+
+      // 其他
+      { name: 'Figma', scheme: 'figma' },
+      { name: 'Notion', scheme: 'notion' },
+      { name: '1Password', scheme: 'onepassword' },
+    ]
+  }
+
+  // 方式 1: iframe + 错误检测（Chrome 系）
+  probeWithIframe(scheme) {
+    return new Promise((resolve) => {
+      const iframe = document.createElement('iframe')
+      iframe.style.display = 'none'
+      document.body.appendChild(iframe)
+
+      const timer = setTimeout(() => {
+        cleanup()
+        resolve(false) // 超时 → 未注册
+      }, 1000)
+
+      const cleanup = () => {
+        clearTimeout(timer)
+        iframe.remove()
+        window.removeEventListener('blur', onBlur)
+      }
+
+      // 如果应用被唤起，窗口会失焦
+      const onBlur = () => {
+        cleanup()
+        resolve(true)
+      }
+      window.addEventListener('blur', onBlur)
+
+      try {
+        iframe.contentWindow.location.href = `${scheme}://probe`
+      } catch (e) {
+        // 某些浏览器会抛出异常 → 协议未注册
+        cleanup()
+        resolve(false)
+      }
+    })
+  }
+
+  // 方式 2: 利用 Chrome 的 navigation failure 检测
+  // Chrome 90+ 会对未注册协议返回特定错误
+  probeWithNavigation(scheme) {
+    return new Promise((resolve) => {
+      const a = document.createElement('a')
+      a.href = `${scheme}://probe`
+
+      // 监听是否触发了 "外部协议请求" 弹窗
+      // 如果弹窗出现 → 协议已注册
+      const startTime = performance.now()
+
+      const handler = () => {
+        const elapsed = performance.now() - startTime
+        // 弹窗通常在 50ms 内出现
+        resolve(elapsed < 100)
+        window.removeEventListener('blur', handler)
+      }
+
+      window.addEventListener('blur', handler)
+      a.click()
+
+      setTimeout(() => {
+        window.removeEventListener('blur', handler)
+        resolve(false)
+      }, 500)
+    })
+  }
+
+  // 方式 3: 利用 custom handler 的时序差异
+  // 已注册协议的响应时间与未注册的不同
+  probeWithTiming(scheme) {
+    return new Promise((resolve) => {
+      const iframe = document.createElement('iframe')
+      iframe.style.display = 'none'
+      document.body.appendChild(iframe)
+
+      const start = performance.now()
+
+      iframe.onload = () => {
+        const elapsed = performance.now() - start
+        iframe.remove()
+        // 已注册协议通常加载更快（或触发不同的行为）
+        resolve(elapsed < 20)
+      }
+
+      iframe.onerror = () => {
+        iframe.remove()
+        resolve(false)
+      }
+
+      iframe.src = `${scheme}://probe`
+
+      // 兜底超时
+      setTimeout(() => {
+        iframe.remove()
+        resolve(false)
+      }, 1000)
+    })
+  }
+
+  // 批量探测，生成指纹
+  async generateFingerprint() {
+    const results = {}
+
+    // 串行探测，避免多个弹窗同时出现
+    for (const { name, scheme } of this.protocols) {
+      results[name] = await this.probeWithIframe(scheme)
+      // 间隔一小段时间，避免被浏览器限流
+      await new Promise(r => setTimeout(r, 100))
+    }
+
+    return results
+  }
+
+  // 生成紧凑的指纹字符串
+  async getCompactFingerprint() {
+    const results = await this.generateFingerprint()
+    // 将布尔数组转为位图字符串: "10110010..."
+    const bitmap = this.protocols
+      .map(p => results[p.name] ? '1' : '0')
+      .join('')
+    return bitmap
+  }
+}
+```
+
+#### 浏览器的防护演进
+
+这个技术之所以受到关注，是因为 2021 年的一个著名案例——[scheme flooding](https://fingerprintjs.com/blog/external-protocol-flooding/) 攻击：
+
+```
+┌─────────────────────────────────────────────────────┐
+│              协议探测指纹的攻防时间线                    │
+├─────────────────────────────────────────────────────┤
+│                                                     │
+│  2021 之前:                                          │
+│    ✅ iframe 方式可以静默探测                          │
+│    ✅ 无用户感知，无弹窗                               │
+│    ✅ 跨浏览器有效（Chrome/Firefox/Safari/Tor）        │
+│                                                     │
+│  2021 Scheme Flooding 曝光后:                        │
+│    🔒 Chrome 90+: 需要用户交互才能触发协议弹窗          │
+│    🔒 Firefox 91+: 限制 iframe 中的协议导航            │
+│    🔒 Safari 15+: 阻止跨域 iframe 的协议请求           │
+│    🔒 Tor Browser: 统一返回"已注册"以消除差异           │
+│                                                     │
+│  2024+:                                             │
+│    🔒 Chrome: 引入 Protocol Handler Interstitial     │
+│    🔒 所有主流浏览器默认阻止静默协议探测                  │
+│                                                     │
+└─────────────────────────────────────────────────────┘
+```
+
+#### Scheme Flooding 的核心技巧
+
+```javascript
+// 2021 年 FingerprintJS 披露的 scheme flooding 技术
+// 利用了各浏览器处理未知协议时的不同行为
+
+// Chrome: 利用 chrome:// 内部页面的错误处理
+// 当协议未注册时，Chrome 会显示 "ERR_UNKNOWN_URL_SCHEME"
+// 通过检测 iframe 是否触发了这个错误来判断
+
+// Firefox: 利用 iframe 的 onload/onerror 时序
+// 已注册协议 → 触发外部应用确认弹窗 → iframe 不会触发 onload
+// 未注册协议 → 直接触发 onerror
+
+// Safari: 利用 popstate 事件
+// 已注册协议 → 触发 Smart App Banner → 产生 popstate
+// 未注册协议 → 无 popstate 事件
+
+// Tor Browser (基于 Firefox):
+// 与 Firefox 相同的机制，但更严重
+// 因为 Tor 用户依赖匿名性，协议指纹可以跨浏览器追踪
+```
+
+#### 与自定义协议注册的关系
+
+[自定义协议注册](./custom-protocol) 中的 `registerProtocolHandler` 本身不直接用于指纹采集，但两者密切相关：
+
+```
+registerProtocolHandler          协议探测指纹
+        │                              │
+        │  注册协议处理器                │  探测已注册的协议
+        │  (Web → Web)                 │  (Web → Native App)
+        │                              │
+        ▼                              ▼
+  网站注册为 web+xxx              检测 native 协议
+  协议的处理程序                   如 slack://, vscode://
+        │                              │
+        │                              │
+        └──────────┬───────────────────┘
+                   │
+                   ▼
+          都涉及浏览器的协议处理机制
+          但攻击面不同：
+          - registerProtocolHandler: web+ 前缀，受限
+          - Native 协议探测: 无前缀限制，信息量大
+```
+
+关键区别：
+- `registerProtocolHandler` 注册的是 Web 协议处理器（`web+xxx`），由浏览器管理，不暴露本地应用信息
+- 指纹探测针对的是操作系统级别注册的 native 协议（`slack://`、`vscode://`），这些反映了用户实际安装的软件
+
+## 完整指纹生成器
+
+```javascript
+class BrowserFingerprint {
+  constructor() {
+    this.components = {}
+  }
+
+  async collect() {
+    // 并行收集所有指纹组件
+    const [
+      basic,
+      canvasHash,
+      webgl,
+      audioHash,
+      fonts,
+    ] = await Promise.all([
+      this.collectBasic(),
+      this.collectCanvas(),
+      this.collectWebGL(),
+      this.collectAudio(),
+      this.collectFonts(),
+    ])
+
+    this.components = {
+      basic,
+      canvas: canvasHash,
+      webgl,
+      audio: audioHash,
+      fonts,
+    }
+
+    return this.components
+  }
+
+  collectBasic() {
+    return new BasicFingerprint().collect()
+  }
+
+  async collectCanvas() {
+    return new CanvasFingerprint().hash()
+  }
+
+  collectWebGL() {
+    return new WebGLFingerprint().collect()
+  }
+
+  async collectAudio() {
+    return new AudioFingerprint().generate()
+  }
+
+  async collectFonts() {
+    return new FontFingerprint().detectWithFontFace()
+  }
+
+  // 生成最终指纹
+  async generateFingerprint() {
+    await this.collect()
+
+    // 序列化所有组件
+    const serialized = JSON.stringify(this.components, Object.keys(this.components).sort())
+
+    // 生成哈希
+    const encoder = new TextEncoder()
+    const data = encoder.encode(serialized)
+    const hashBuffer = await crypto.subtle.digest('SHA-256', data)
+    const hashArray = Array.from(new Uint8Array(hashBuffer))
+
+    return {
+      fingerprint: hashArray.map(b => b.toString(16).padStart(2, '0')).join(''),
+      components: this.components,
+    }
+  }
+
+  // 计算指纹熵（唯一性评估）
+  calculateEntropy() {
+    const componentEntropy = {
+      userAgent: 10,
+      language: 4,
+      timezone: 5,
+      screenResolution: 6,
+      canvas: 12,
+      webgl: 8,
+      audio: 6,
+      fonts: 10,
+    }
+
+    let totalEntropy = 0
+    for (const [key, value] of Object.entries(componentEntropy)) {
+      if (this.components[key] || this.components.basic?.[key]) {
+        totalEntropy += value
+      }
+    }
+
+    return totalEntropy
+  }
+}
+
+// 使用
+const fp = new BrowserFingerprint()
+const result = await fp.generateFingerprint()
+console.log('Fingerprint:', result.fingerprint)
+console.log('Entropy:', fp.calculateEntropy(), 'bits')
+```
+
+## 指纹防护技术
+
+### 检测指纹采集
+
+```javascript
+class FingerprintDetector {
+  constructor() {
+    this.suspiciousActivities = []
+    this.setupMonitoring()
+  }
+
+  setupMonitoring() {
+    // 监控 Canvas 读取
+    const originalToDataURL = HTMLCanvasElement.prototype.toDataURL
+    HTMLCanvasElement.prototype.toDataURL = function(...args) {
+      console.warn('Canvas fingerprinting detected')
+      return originalToDataURL.apply(this, args)
+    }
+
+    // 监控 WebGL 参数读取
+    const originalGetParameter = WebGLRenderingContext.prototype.getParameter
+    WebGLRenderingContext.prototype.getParameter = function(param) {
+      const sensitiveParams = [
+        this.VENDOR, this.RENDERER,
+        37445, 37446  // UNMASKED_VENDOR_WEBGL, UNMASKED_RENDERER_WEBGL
+      ]
+      if (sensitiveParams.includes(param)) {
+        console.warn('WebGL fingerprinting detected')
+      }
+      return originalGetParameter.call(this, param)
+    }
+
+    // 监控 AudioContext
+    const originalCreateOscillator = AudioContext.prototype.createOscillator
+    AudioContext.prototype.createOscillator = function() {
+      console.warn('Audio fingerprinting detected')
+      return originalCreateOscillator.call(this)
+    }
+  }
+}
+```
+
+### 指纹混淆
+
+```javascript
+class FingerprintSpoofing {
+  // 随机化 Canvas 输出
+  static spoofCanvas() {
+    const originalToDataURL = HTMLCanvasElement.prototype.toDataURL
+    HTMLCanvasElement.prototype.toDataURL = function(type) {
+      const ctx = this.getContext('2d')
+      if (ctx) {
+        // 添加微小噪声
+        const imageData = ctx.getImageData(0, 0, this.width, this.height)
+        for (let i = 0; i < imageData.data.length; i += 4) {
+          // 随机修改 1-2 个像素值
+          if (Math.random() < 0.01) {
+            imageData.data[i] = (imageData.data[i] + Math.floor(Math.random() * 3) - 1) % 256
+          }
+        }
+        ctx.putImageData(imageData, 0, 0)
+      }
+      return originalToDataURL.call(this, type)
+    }
+  }
+
+  // 随机化 WebGL 参数
+  static spoofWebGL() {
+    const originalGetParameter = WebGLRenderingContext.prototype.getParameter
+    WebGLRenderingContext.prototype.getParameter = function(param) {
+      // 返回通用值
+      if (param === 37445) return 'Google Inc.'  // UNMASKED_VENDOR
+      if (param === 37446) return 'ANGLE (Intel, Mesa Intel(R) UHD Graphics, OpenGL 4.6)'
+      return originalGetParameter.call(this, param)
+    }
+  }
+
+  // 随机化字体列表
+  static spoofFonts() {
+    // 通过 CSS 注入假字体
+    const style = document.createElement('style')
+    style.textContent = `
+      @font-face {
+        font-family: 'FakeFont';
+        src: local('Arial');
+      }
+    `
+    document.head.appendChild(style)
+  }
+}
+```
+
+## 最佳实践
+
+### 服务端指纹验证
+
+```javascript
+// 服务端验证指纹一致性
+class FingerprintValidator {
+  constructor(redis) {
+    this.redis = redis
+  }
+
+  async validate(userId, fingerprint, components) {
+    const key = `fp:${userId}`
+    const stored = await this.redis.get(key)
+
+    if (!stored) {
+      // 首次访问，存储指纹
+      await this.redis.set(key, JSON.stringify({
+        fingerprint,
+        components,
+        createdAt: Date.now(),
+      }), 'EX', 86400 * 30)
+      return { valid: true, isNew: true }
+    }
+
+    const storedData = JSON.parse(stored)
+
+    // 计算相似度
+    const similarity = this.calculateSimilarity(storedData.components, components)
+
+    if (similarity < 0.7) {
+      // 指纹变化过大，可能是不同设备或伪造
+      return { valid: false, similarity, reason: 'fingerprint_mismatch' }
+    }
+
+    return { valid: true, similarity }
+  }
+
+  calculateSimilarity(stored, current) {
+    let matches = 0
+    let total = 0
+
+    const compare = (a, b) => {
+      if (typeof a === 'object' && typeof b === 'object') {
+        for (const key of Object.keys(a)) {
+          total++
+          if (JSON.stringify(a[key]) === JSON.stringify(b[key])) {
+            matches++
+          }
+        }
+      } else {
+        total++
+        if (a === b) matches++
+      }
+    }
+
+    compare(stored, current)
+    return total > 0 ? matches / total : 0
+  }
+}
+```
+
+### 隐私合规
+
+```javascript
+// GDPR 合规的指纹采集
+class PrivacyCompliantFingerprint {
+  constructor() {
+    this.consentGiven = false
+  }
+
+  async requestConsent() {
+    // 显示同意弹窗
+    return new Promise((resolve) => {
+      // 实现同意 UI
+      this.consentGiven = true
+      resolve(true)
+    })
+  }
+
+  async collect() {
+    if (!this.consentGiven) {
+      const consent = await this.requestConsent()
+      if (!consent) {
+        throw new Error('User consent required')
+      }
+    }
+
+    // 只收集必要的、非敏感的信息
+    return {
+      // 不收集精确的硬件信息
+      screenCategory: this.categorizeScreen(),
+      // 不收集完整的 User-Agent
+      browserFamily: this.getBrowserFamily(),
+      // 不收集精确时区
+      timezoneRegion: this.getTimezoneRegion(),
+    }
+  }
+
+  categorizeScreen() {
+    const width = screen.width
+    if (width < 768) return 'mobile'
+    if (width < 1024) return 'tablet'
+    return 'desktop'
+  }
+
+  getBrowserFamily() {
+    const ua = navigator.userAgent
+    if (ua.includes('Chrome')) return 'chrome'
+    if (ua.includes('Firefox')) return 'firefox'
+    if (ua.includes('Safari')) return 'safari'
+    return 'other'
+  }
+
+  getTimezoneRegion() {
+    const offset = new Date().getTimezoneOffset()
+    if (offset >= -180 && offset <= 60) return 'europe'
+    if (offset >= -720 && offset <= -180) return 'asia'
+    if (offset >= 180 && offset <= 480) return 'americas'
+    return 'other'
+  }
+}
+```

@@ -39,3 +39,14 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# python
+__pycache__/
+*.py[cod]
+
+# local captures & generated output (may contain secrets)
+*.har
+demo/*/output/
+
+# account state (plaintext credentials)
+demo/**/mother_account.json

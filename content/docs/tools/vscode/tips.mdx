@@ -1,0 +1,227 @@
+---
+title: VS Code 高效使用
+description: VS Code 快捷键、插件与配置技巧
+date: 2025-01-01
+tags: ['VS Code', '工具', '效率']
+---
+
+# VS Code 高效使用
+
+掌握 VS Code 提升开发效率。
+
+## 常用快捷键
+
+### 基础操作
+
+| 快捷键 | 功能 |
+|--------|------|
+| `Cmd + P` | 快速打开文件 |
+| `Cmd + Shift + P` | 命令面板 |
+| `Cmd + ,` | 打开设置 |
+| `Cmd + B` | 切换侧边栏 |
+| `Cmd + J` | 切换终端 |
+| `Cmd + \` | 拆分编辑器 |
+| `Cmd + W` | 关闭当前文件 |
+| `Cmd + Shift + T` | 重新打开关闭的文件 |
+
+### 编辑
+
+| 快捷键 | 功能 |
+|--------|------|
+| `Cmd + D` | 选中下一个相同内容 |
+| `Cmd + Shift + L` | 选中所有相同内容 |
+| `Alt + Click` | 多光标 |
+| `Alt + Up/Down` | 移动行 |
+| `Shift + Alt + Up/Down` | 复制行 |
+| `Cmd + Shift + K` | 删除行 |
+| `Cmd + Enter` | 在下方插入行 |
+| `Cmd + Shift + Enter` | 在上方插入行 |
+| `Cmd + /` | 切换注释 |
+| `Shift + Alt + F` | 格式化文档 |
+| `Cmd + .` | 快速修复 |
+
+### 导航
+
+| 快捷键 | 功能 |
+|--------|------|
+| `Cmd + G` | 跳转到行 |
+| `Cmd + Shift + O` | 跳转到符号 |
+| `F12` | 跳转到定义 |
+| `Shift + F12` | 查看引用 |
+| `Cmd + Shift + F` | 全局搜索 |
+| `Cmd + Shift + H` | 全局替换 |
+| `Ctrl + Tab` | 切换文件 |
+| `Cmd + 1/2/3` | 切换编辑器组 |
+
+### 代码折叠
+
+| 快捷键 | 功能 |
+|--------|------|
+| `Cmd + Shift + [` | 折叠 |
+| `Cmd + Shift + ]` | 展开 |
+| `Cmd + K Cmd + 0` | 折叠所有 |
+| `Cmd + K Cmd + J` | 展开所有 |
+
+## 推荐插件
+
+### 必装插件
+
+```json
+{
+  "recommendations": [
+    "esbenp.prettier-vscode",
+    "dbaeumer.vscode-eslint",
+    "bradlc.vscode-tailwindcss",
+    "formulahendry.auto-rename-tag",
+    "christian-kohler.path-intellisense",
+    "usernamehw.errorlens",
+    "eamodio.gitlens",
+    "github.copilot"
+  ]
+}
+```
+
+### 主题与图标
+
+- **One Dark Pro** - 暗色主题
+- **GitHub Theme** - GitHub 风格
+- **Material Icon Theme** - 文件图标
+
+## 常用配置
+
+### settings.json
+
+```json
+{
+  "editor.fontSize": 14,
+  "editor.tabSize": 2,
+  "editor.wordWrap": "on",
+  "editor.formatOnSave": true,
+  "editor.defaultFormatter": "esbenp.prettier-vscode",
+  "editor.codeActionsOnSave": {
+    "source.fixAll.eslint": "explicit",
+    "source.organizeImports": "explicit"
+  },
+  "editor.bracketPairColorization.enabled": true,
+  "editor.guides.bracketPairs": true,
+  "editor.minimap.enabled": false,
+  "editor.cursorBlinking": "smooth",
+  "editor.cursorSmoothCaretAnimation": "on",
+  "editor.smoothScrolling": true,
+
+  "files.autoSave": "onFocusChange",
+  "files.trimTrailingWhitespace": true,
+  "files.insertFinalNewline": true,
+
+  "terminal.integrated.fontSize": 13,
+
+  "workbench.colorTheme": "One Dark Pro",
+  "workbench.iconTheme": "material-icon-theme",
+  "workbench.startupEditor": "none"
+}
+```
+
+### 语言特定配置
+
+```json
+{
+  "[javascript]": {
+    "editor.defaultFormatter": "esbenp.prettier-vscode"
+  },
+  "[typescript]": {
+    "editor.defaultFormatter": "esbenp.prettier-vscode"
+  },
+  "[json]": {
+    "editor.defaultFormatter": "esbenp.prettier-vscode"
+  },
+  "[markdown]": {
+    "editor.wordWrap": "on",
+    "editor.quickSuggestions": false
+  }
+}
+```
+
+## 代码片段
+
+### 创建自定义片段
+
+`Cmd + Shift + P` → "Snippets: Configure User Snippets"
+
+```json
+{
+  "React Functional Component": {
+    "prefix": "rfc",
+    "body": [
+      "export default function ${1:Component}() {",
+      "  return (",
+      "    <div>",
+      "      $0",
+      "    </div>",
+      "  )",
+      "}"
+    ],
+    "description": "React Functional Component"
+  },
+  "Console Log": {
+    "prefix": "cl",
+    "body": "console.log('$1:', $1)",
+    "description": "Console log with label"
+  },
+  "Try Catch": {
+    "prefix": "tc",
+    "body": [
+      "try {",
+      "  $1",
+      "} catch (error) {",
+      "  console.error(error)",
+      "}"
+    ]
+  }
+}
+```
+
+## 工作区
+
+### 多项目工作区
+
+创建 `.code-workspace` 文件：
+
+```json
+{
+  "folders": [
+    { "path": "./frontend" },
+    { "path": "./backend" },
+    { "path": "./shared" }
+  ],
+  "settings": {
+    "files.exclude": {
+      "**/node_modules": true
+    }
+  }
+}
+```
+
+## 调试配置
+
+### launch.json
+
+```json
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "type": "node",
+      "request": "launch",
+      "name": "Debug Node.js",
+      "program": "${workspaceFolder}/src/index.js"
+    },
+    {
+      "type": "chrome",
+      "request": "launch",
+      "name": "Debug in Chrome",
+      "url": "http://localhost:3000",
+      "webRoot": "${workspaceFolder}"
+    }
+  ]
+}
+```

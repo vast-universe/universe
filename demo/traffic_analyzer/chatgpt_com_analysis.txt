@@ -1,0 +1,250 @@
+================================================================
+  HTTP 流量自动分析报告
+================================================================
+
+────────────────────────────────────────────────────────────────
+  API 端点
+────────────────────────────────────────────────────────────────
+
+  [ 0] ✓ GET    chatgpt.com/                                                       → 200
+  [ 1] ✓ POST   chatgpt.com/cdn-cgi/challenge-platform/h/g/jsd/oneshot/ea2d291c0fd → 200  body: W74Fv3plZsjhh89ZhpaRcRFjRWFjyFphRvR-GHRm
+  [ 2] ✓ GET    chatgpt.com/backend-anon/accounts/check/v4-2023-04-27              → 200
+  [ 3] ✓ GET    chatgpt.com/backend-anon/me                                        → 200
+  [ 4] ✓ POST   chatgpt.com/backend-anon/sentinel/chat-requirements/prepare        → 200
+  [ 5] ✓ GET    chatgpt.com/backend-anon/system_hints                              → 200
+  [ 6] ✓ GET    chatgpt.com/backend-anon/system_hints                              → 200
+  [ 7] ✓ GET    chatgpt.com/backend-anon/models                                    → 200
+  [ 8] ✓ POST   chatgpt.com/backend-anon/conversation/init                         → 200
+  [ 9] ✓ GET    chatgpt.com/backend-anon/settings/redeemed_free_trial_on_device    → 200
+  [10] ✓ GET    chatgpt.com/backend-anon/settings/voices                           → 200
+  [11] ✓ GET    chatgpt.com/backend-anon/accounts/passkey/challenge                → 200
+  [12] ✓ GET    chatgpt.com/backend-anon/checkout_pricing_config/countries         → 200
+  [13] ✓ POST   chatgpt.com/backend-anon/sentinel/chat-requirements/finalize       → 200
+  [14] ✓ GET    chatgpt.com/backend-anon/checkout_pricing_config/configs/US        → 200
+  [15] ✓ GET    chatgpt.com/api/auth/providers                                     → 200
+  [16] ✓ GET    chatgpt.com/api/auth/csrf                                          → 200
+  [17] ✓ POST   chatgpt.com/api/auth/signin/openai                                 → 200  keys: callbackUrl, csrfToken, json
+  [18] ✓ GET    auth.openai.com/api/accounts/authorize                                 → 302
+  [19] ✓ GET    auth.openai.com/create-account/password                                → 200
+  [20] ✓ POST   featureassets.org/v1/initialize                                          → 200  keys: 
+  [21] ✓ GET    sentinel.openai.com/backend-api/sentinel/frame.html                        → 200
+  [22] ✓ POST   sentinel.openai.com/backend-api/sentinel/req                               → 200  keys: p, id, flow
+  [23] ✓ POST   sentinel.openai.com/cdn-cgi/challenge-platform/h/g/jsd/oneshot/ea2d291c0fd → 200  body: W74Fv3plZsjhh89ZhpaRcROgRd4RYRtFm+yFZ8RC
+
+────────────────────────────────────────────────────────────────
+  Cookie 链 (Set-Cookie → 使用)
+────────────────────────────────────────────────────────────────
+
+  __Host-next-auth.csrf-token:
+    设置: [0] GET /
+    使用: [1] POST /cdn-cgi/challenge-platform/h/g/jsd/oneshot/ea2d291c0fdc/0.8271438102270416:1773588666:AH0ZJ7TsQA9srsZLEDSZd-CwJp7RpU2t54GO-CRBNxM/9dcce90e38955304, [2] GET /backend-anon/accounts/check/v4-2023-04-27, [3] GET /backend-anon/me, [4] POST /backend-anon/sentinel/chat-requirements/prepare
+          ... 共 17 次
+  __Secure-next-auth.callback-url:
+    设置: [0] GET /
+    使用: [1] POST /cdn-cgi/challenge-platform/h/g/jsd/oneshot/ea2d291c0fdc/0.8271438102270416:1773588666:AH0ZJ7TsQA9srsZLEDSZd-CwJp7RpU2t54GO-CRBNxM/9dcce90e38955304, [2] GET /backend-anon/accounts/check/v4-2023-04-27, [3] GET /backend-anon/me, [4] POST /backend-anon/sentinel/chat-requirements/prepare
+          ... 共 17 次
+  oai-chat-web-route:
+    设置: [0] GET /
+    使用: [1] POST /cdn-cgi/challenge-platform/h/g/jsd/oneshot/ea2d291c0fdc/0.8271438102270416:1773588666:AH0ZJ7TsQA9srsZLEDSZd-CwJp7RpU2t54GO-CRBNxM/9dcce90e38955304, [2] GET /backend-anon/accounts/check/v4-2023-04-27, [3] GET /backend-anon/me, [4] POST /backend-anon/sentinel/chat-requirements/prepare
+          ... 共 17 次
+  oai-did:
+    设置: [0] GET /
+    使用: [1] POST /cdn-cgi/challenge-platform/h/g/jsd/oneshot/ea2d291c0fdc/0.8271438102270416:1773588666:AH0ZJ7TsQA9srsZLEDSZd-CwJp7RpU2t54GO-CRBNxM/9dcce90e38955304, [2] GET /backend-anon/accounts/check/v4-2023-04-27, [3] GET /backend-anon/me, [4] POST /backend-anon/sentinel/chat-requirements/prepare
+          ... 共 21 次
+  __cf_bm:
+    设置: [0] GET /
+    使用: [1] POST /cdn-cgi/challenge-platform/h/g/jsd/oneshot/ea2d291c0fdc/0.8271438102270416:1773588666:AH0ZJ7TsQA9srsZLEDSZd-CwJp7RpU2t54GO-CRBNxM/9dcce90e38955304, [2] GET /backend-anon/accounts/check/v4-2023-04-27, [3] GET /backend-anon/me, [4] POST /backend-anon/sentinel/chat-requirements/prepare
+          ... 共 21 次
+  __cflb:
+    设置: [0] GET /
+    使用: [1] POST /cdn-cgi/challenge-platform/h/g/jsd/oneshot/ea2d291c0fdc/0.8271438102270416:1773588666:AH0ZJ7TsQA9srsZLEDSZd-CwJp7RpU2t54GO-CRBNxM/9dcce90e38955304, [2] GET /backend-anon/accounts/check/v4-2023-04-27, [3] GET /backend-anon/me, [4] POST /backend-anon/sentinel/chat-requirements/prepare
+          ... 共 21 次
+  _cfuvid:
+    设置: [0] GET /
+    使用: [1] POST /cdn-cgi/challenge-platform/h/g/jsd/oneshot/ea2d291c0fdc/0.8271438102270416:1773588666:AH0ZJ7TsQA9srsZLEDSZd-CwJp7RpU2t54GO-CRBNxM/9dcce90e38955304, [2] GET /backend-anon/accounts/check/v4-2023-04-27, [3] GET /backend-anon/me, [4] POST /backend-anon/sentinel/chat-requirements/prepare
+          ... 共 21 次
+  cf_clearance:
+    设置: [1] POST /cdn-cgi/challenge-platform/h/g/jsd/oneshot/ea2d291c0fdc/0.8271438102270416:1773588666:AH0ZJ7TsQA9srsZLEDSZd-CwJp7RpU2t54GO-CRBNxM/9dcce90e38955304
+    使用: [11] GET /backend-anon/accounts/passkey/challenge, [12] GET /backend-anon/checkout_pricing_config/countries, [13] POST /backend-anon/sentinel/chat-requirements/finalize, [14] GET /backend-anon/checkout_pricing_config/configs/US
+          ... 共 7 次
+  _dd_s:
+    设置: (预设/浏览器)
+    使用: [1] POST /cdn-cgi/challenge-platform/h/g/jsd/oneshot/ea2d291c0fdc/0.8271438102270416:1773588666:AH0ZJ7TsQA9srsZLEDSZd-CwJp7RpU2t54GO-CRBNxM/9dcce90e38955304, [2] GET /backend-anon/accounts/check/v4-2023-04-27, [3] GET /backend-anon/me, [4] POST /backend-anon/sentinel/chat-requirements/prepare
+          ... 共 17 次
+  oai-sc:
+    设置: [4] POST /backend-anon/sentinel/chat-requirements/prepare
+    使用: [13] POST /backend-anon/sentinel/chat-requirements/finalize, [14] GET /backend-anon/checkout_pricing_config/configs/US, [15] GET /api/auth/providers, [16] GET /api/auth/csrf
+          ... 共 6 次
+  oai-hm:
+    设置: (预设/浏览器)
+    使用: [10] GET /backend-anon/settings/voices, [11] GET /backend-anon/accounts/passkey/challenge, [12] GET /backend-anon/checkout_pricing_config/countries, [13] POST /backend-anon/sentinel/chat-requirements/finalize
+          ... 共 8 次
+  oai-asli:
+    设置: (预设/浏览器)
+    使用: [12] GET /backend-anon/checkout_pricing_config/countries, [13] POST /backend-anon/sentinel/chat-requirements/finalize, [14] GET /backend-anon/checkout_pricing_config/configs/US, [15] GET /api/auth/providers
+          ... 共 6 次
+  g_state:
+    设置: (预设/浏览器)
+    使用: [14] GET /backend-anon/checkout_pricing_config/configs/US, [15] GET /api/auth/providers, [16] GET /api/auth/csrf, [17] POST /api/auth/signin/openai
+  _ga:
+    设置: (预设/浏览器)
+    使用: [15] GET /api/auth/providers, [16] GET /api/auth/csrf, [17] POST /api/auth/signin/openai
+  _ga_9SHBSK2D9J:
+    设置: (预设/浏览器)
+    使用: [15] GET /api/auth/providers, [16] GET /api/auth/csrf, [17] POST /api/auth/signin/openai
+  __Secure-next-auth.state:
+    设置: [17] POST /api/auth/signin/openai
+  oai-login-csrf_dev_3772291445:
+    设置: [18] GET /api/accounts/authorize
+    使用: [19] GET /create-account/password
+  rg_context:
+    设置: [18] GET /api/accounts/authorize
+    使用: [19] GET /create-account/password
+  iss_context:
+    设置: [18] GET /api/accounts/authorize
+    使用: [19] GET /create-account/password
+  auth_provider:
+    设置: [18] GET /api/accounts/authorize
+    使用: [19] GET /create-account/password
+  login_session:
+    设置: [18] GET /api/accounts/authorize
+    使用: [19] GET /create-account/password
+  hydra_redirect:
+    设置: [18] GET /api/accounts/authorize
+    使用: [19] GET /create-account/password
+  oai-client-auth-session:
+    设置: [18] GET /api/accounts/authorize
+    使用: [19] GET /create-account/password
+  unified_session_manifest:
+    设置: [18] GET /api/accounts/authorize
+    使用: [19] GET /create-account/password
+  auth-session-minimized:
+    设置: [18] GET /api/accounts/authorize
+    使用: [19] GET /create-account/password
+  GCLB:
+    设置: [20] POST /v1/initialize
+
+────────────────────────────────────────────────────────────────
+  疑似签名/加密参数
+────────────────────────────────────────────────────────────────
+
+  [2] GET /backend-anon/accounts/check/v4-2023-04-27
+    header.oai-device-id (uuid)
+    值: 4c5f7bfc-94f5-44b2-a8f8-ca7523e1696f
+  [3] GET /backend-anon/me
+    header.oai-device-id (uuid)
+    值: 4c5f7bfc-94f5-44b2-a8f8-ca7523e1696f
+  [4] POST /backend-anon/sentinel/chat-requirements/prepare
+    header.oai-device-id (uuid)
+    值: 4c5f7bfc-94f5-44b2-a8f8-ca7523e1696f
+  [5] GET /backend-anon/system_hints
+    header.oai-device-id (uuid)
+    值: 4c5f7bfc-94f5-44b2-a8f8-ca7523e1696f
+  [6] GET /backend-anon/system_hints
+    header.oai-device-id (uuid)
+    值: 4c5f7bfc-94f5-44b2-a8f8-ca7523e1696f
+  [7] GET /backend-anon/models
+    header.oai-device-id (uuid)
+    值: 4c5f7bfc-94f5-44b2-a8f8-ca7523e1696f
+  [8] POST /backend-anon/conversation/init
+    header.oai-device-id (uuid)
+    值: 4c5f7bfc-94f5-44b2-a8f8-ca7523e1696f
+  [9] GET /backend-anon/settings/redeemed_free_trial_on_device
+    header.oai-device-id (uuid)
+    值: 4c5f7bfc-94f5-44b2-a8f8-ca7523e1696f
+  [10] GET /backend-anon/settings/voices
+    header.oai-device-id (uuid)
+    值: 4c5f7bfc-94f5-44b2-a8f8-ca7523e1696f
+  [11] GET /backend-anon/accounts/passkey/challenge
+    header.oai-device-id (uuid)
+    值: 4c5f7bfc-94f5-44b2-a8f8-ca7523e1696f
+  [12] GET /backend-anon/checkout_pricing_config/countries
+    header.oai-device-id (uuid)
+    值: 4c5f7bfc-94f5-44b2-a8f8-ca7523e1696f
+  [13] POST /backend-anon/sentinel/chat-requirements/finalize
+    header.oai-device-id (uuid)
+    值: 4c5f7bfc-94f5-44b2-a8f8-ca7523e1696f
+  [14] GET /backend-anon/checkout_pricing_config/configs/US
+    header.oai-device-id (uuid)
+    值: 4c5f7bfc-94f5-44b2-a8f8-ca7523e1696f
+  [17] POST /api/auth/signin/openai
+    body.csrfToken (sha256)
+    值: 04ccd6e5dcf8270f49e9930a40dc33bcc5598b564f2e460ae0f5438ff035ef60
+  [20] POST /v1/initialize
+    body. (base64)
+    值: 0XfsxWdupjIsJXVrNWYixGbhZmIsICMzEDZwUjMhFTMwEWLzE2M50CNwgDNtEmMlhTL0YzY5UWOhVmI6ICRJ52bpN3clNnIsIiZ2
+  [22] POST /backend-api/sentinel/req
+    body.id (uuid)
+    值: 4c5f7bfc-94f5-44b2-a8f8-ca7523e1696f
+
+────────────────────────────────────────────────────────────────
+  请求间数据依赖 (响应值 → 后续请求)
+────────────────────────────────────────────────────────────────
+
+  resp[20](/v1/initialize).evaluated_keys.customIDs.stableID
+    └→ req[2](/backend-anon/accounts/check/v4-2023-04-27).header.oai-device-id
+       值: 4c5f7bfc-94f5-44b2-a8f8-ca7523e1696f
+  resp[20](/v1/initialize).evaluated_keys.customIDs.stableID
+    └→ req[3](/backend-anon/me).header.oai-device-id
+       值: 4c5f7bfc-94f5-44b2-a8f8-ca7523e1696f
+  resp[20](/v1/initialize).evaluated_keys.customIDs.stableID
+    └→ req[4](/backend-anon/sentinel/chat-requirements/prepare).header.oai-device-id
+       值: 4c5f7bfc-94f5-44b2-a8f8-ca7523e1696f
+  resp[20](/v1/initialize).evaluated_keys.customIDs.stableID
+    └→ req[5](/backend-anon/system_hints).header.oai-device-id
+       值: 4c5f7bfc-94f5-44b2-a8f8-ca7523e1696f
+  resp[20](/v1/initialize).evaluated_keys.customIDs.stableID
+    └→ req[6](/backend-anon/system_hints).header.oai-device-id
+       值: 4c5f7bfc-94f5-44b2-a8f8-ca7523e1696f
+  resp[20](/v1/initialize).evaluated_keys.customIDs.stableID
+    └→ req[7](/backend-anon/models).header.oai-device-id
+       值: 4c5f7bfc-94f5-44b2-a8f8-ca7523e1696f
+  resp[20](/v1/initialize).evaluated_keys.customIDs.stableID
+    └→ req[8](/backend-anon/conversation/init).header.oai-device-id
+       值: 4c5f7bfc-94f5-44b2-a8f8-ca7523e1696f
+  resp[20](/v1/initialize).evaluated_keys.customIDs.stableID
+    └→ req[9](/backend-anon/settings/redeemed_free_trial_on_device).header.oai-device-id
+       值: 4c5f7bfc-94f5-44b2-a8f8-ca7523e1696f
+  resp[20](/v1/initialize).evaluated_keys.customIDs.stableID
+    └→ req[10](/backend-anon/settings/voices).header.oai-device-id
+       值: 4c5f7bfc-94f5-44b2-a8f8-ca7523e1696f
+  resp[20](/v1/initialize).evaluated_keys.customIDs.stableID
+    └→ req[11](/backend-anon/accounts/passkey/challenge).header.oai-device-id
+       值: 4c5f7bfc-94f5-44b2-a8f8-ca7523e1696f
+  resp[20](/v1/initialize).evaluated_keys.customIDs.stableID
+    └→ req[12](/backend-anon/checkout_pricing_config/countries).header.oai-device-id
+       值: 4c5f7bfc-94f5-44b2-a8f8-ca7523e1696f
+  resp[20](/v1/initialize).evaluated_keys.customIDs.stableID
+    └→ req[13](/backend-anon/sentinel/chat-requirements/finalize).header.oai-device-id
+       值: 4c5f7bfc-94f5-44b2-a8f8-ca7523e1696f
+  resp[20](/v1/initialize).evaluated_keys.customIDs.stableID
+    └→ req[14](/backend-anon/checkout_pricing_config/configs/US).header.oai-device-id
+       值: 4c5f7bfc-94f5-44b2-a8f8-ca7523e1696f
+  resp[16](/api/auth/csrf).csrfToken
+    └→ req[17](/api/auth/signin/openai).body.csrfToken
+       值: 04ccd6e5dcf8270f49e9930a40dc33bcc5598b564f2e460ae0f5438ff035
+  resp[20](/v1/initialize).evaluated_keys.customIDs.stableID
+    └→ req[17](/api/auth/signin/openai).query.ext-oai-did
+       值: 4c5f7bfc-94f5-44b2-a8f8-ca7523e1696f
+  resp[15](/api/auth/providers).openai.callbackUrl
+    └→ req[18](/api/accounts/authorize).query.redirect_uri
+       值: https://chatgpt.com/api/auth/callback/openai
+  resp[20](/v1/initialize).evaluated_keys.customIDs.stableID
+    └→ req[18](/api/accounts/authorize).query.device_id
+       值: 4c5f7bfc-94f5-44b2-a8f8-ca7523e1696f
+  resp[20](/v1/initialize).evaluated_keys.customIDs.stableID
+    └→ req[18](/api/accounts/authorize).query.ext-oai-did
+       值: 4c5f7bfc-94f5-44b2-a8f8-ca7523e1696f
+  resp[20](/v1/initialize).evaluated_keys.customIDs.stableID
+    └→ req[22](/backend-api/sentinel/req).body.id
+       值: 4c5f7bfc-94f5-44b2-a8f8-ca7523e1696f
+
+────────────────────────────────────────────────────────────────
+  统计
+────────────────────────────────────────────────────────────────
+
+  总请求数: 24
+  涉及域名: auth.openai.com, chatgpt.com, featureassets.org, sentinel.openai.com
+  方法分布: {'GET': 16, 'POST': 8}
+  状态码:   {200: 23, 302: 1}
+  总耗时:   16803ms
